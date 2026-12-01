@@ -30,17 +30,23 @@ jobs:
           clang-cl --version
           & "C:/Program Files/LLVM/bin/clang-cl.exe" --version
 
+      # xmake prefers the Clang bundled with Visual Studio (19.1.5, too old for LeviLamina) over the runner's LLVM 20.1.8:
+      # the bundled one is moved out of the way.
+      - run: |
+          $bundled = "C:\Program Files\Microsoft Visual Studio2\Enterprise\VC\Tools\Llvm"
+          if (Test-Path $bundled) { Rename-Item $bundled "Llvm-unused" }
+
       - run: |
           xmake repo -u
 
       # newest LeviLamina 26.60.x first; if it does not build, the last version known to work
       - run: |
-          xmake f -a x64 -m release -p windows --toolchain=clang-cl --sdk="C:/Program Files/LLVM" -v --target_type=${{ matrix.target_type }} -y
+          xmake f -a x64 -m release -p windows -v --target_type=${{ matrix.target_type }} -y
           if ($LASTEXITCODE -ne 0) {
             Write-Host "Newest LeviLamina failed to build, using 26.60.5"
             "LEVILAMINA_VERSION=26.60.5" >> $env:GITHUB_ENV
             $env:LEVILAMINA_VERSION = "26.60.5"
-            xmake f -a x64 -m release -p windows --toolchain=clang-cl --sdk="C:/Program Files/LLVM" -v --target_type=${{ matrix.target_type }} -y
+            xmake f -a x64 -m release -p windows -v --target_type=${{ matrix.target_type }} -y
             exit $LASTEXITCODE
           }
 
