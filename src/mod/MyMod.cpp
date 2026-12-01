@@ -34,6 +34,7 @@
 #include "mc/client/game/ClientInstanceArguments.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/options/IOptionRegistry.h"
+#include "mc/deps/renderer/ViewportInfo.h"
 #include "mc/common/Globals.h"
 #include "mc/client/game/IMinecraftGame.h"
 #include "mc/client/input/ClientInputHandler.h"
@@ -326,11 +327,16 @@ static void popIfTop(Stack const& stack, std::string_view name) {
 }
 
 static void dumpPlayers(IMinecraftGame& game);
+static void spanMonitors(bool on);
+static std::atomic_bool gViewportFromTop = true;
+
 static void runTrigger(std::string const& cmd, int arg) {
     auto client = ll::service::getClientInstance();
     if (!client) return note("trigger {}: no client instance", cmd);
     auto& game = client->getMinecraftGame();
     if (cmd == "pads") dumpPlayers(game); // the same as F9
+    if (cmd == "span") spanMonitors(arg != 0);      // test: the game window over two screens
+    if (cmd == "spany") gViewportFromTop = arg != 0; // test: which corner the viewports count from
     if (cmd == "join") {
         note("adding player on controller {}", arg);
         game.addSubClientInstanceAndAssociateToUser(arg); // goes through the menu like the game's join prompt
@@ -874,6 +880,131 @@ MyMod& MyMod::getInstance() {
 
 static std::atomic_bool      gPlatformHooked = false;
 static auto fn(auto f) { return reinterpret_cast<ll::memory::FuncPtr>(f); }
+
+// ---- Two monitors: the game window spans two screens, and players 1 and 2 each get one of them ----
+// The window is made as big as the two screens together (the game keeps it at the size of one screen otherwise),
+// and each of the two players' viewports is set to the rectangle of their screen inside it.
+static std::atomic_bool gSpan = false;
+static RECT             gSpanRect{};     // the window's rectangle while it spans (virtual desktop coordinates)
+static RECT             gScreens[2]{};   // player 1's screen, player 2's screen
+static HWND             gWindow = nullptr;
+static WNDPROC          gOldProc = nullptr;
+static RECT             gSavedRect{};
+static LONG_PTR         gSavedStyle = 0;
+static bool             gSavedMaximized = false;
+
+static LRESULT CALLBACK spanProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (gSpan && message == WM_GETMINMAXINFO) { // the size limit is the screen's: let the window be as big as both
+        auto* info            = reinterpret_cast<MINMAXINFO*>(l);
+        long  width           = gSpanRect.right - gSpanRect.left, height = gSpanRect.bottom - gSpanRect.top;
+        info->ptMaxPosition   = {gSpanRect.left, gSpanRect.top};
+        info->ptMaxSize       = {width, height};
+        info->ptMaxTrackSize  = {width, height};
+        return 0;
+    }
+    return CallWindowProcW(gOldProc, window, message, w, l);
+}
+
+static HWND findGameWindow() {
+    HWND found = nullptr;
+    long best  = 0;
+    struct Ctx {
+        HWND* found;
+        long* best;
+    } ctx{&found, &best};
+    EnumWindows(
+        [](HWND window, LPARAM l) -> BOOL {
+            auto* c = reinterpret_cast<Ctx*>(l);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(window, &pid);
+            RECT r;
+            if (pid != GetCurrentProcessId() || !IsWindowVisible(window) || GetWindow(window, GW_OWNER)
+                || !GetWindowRect(window, &r))
+                return TRUE;
+            if (long area = (r.right - r.left) * (r.bottom - r.top); area > *c->best) *c->best = area, *c->found = window;
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx)
+    );
+    return found;
+}
+
+static void spanMonitors(bool on) {
+    HWND window = gWindow ? gWindow : findGameWindow();
+    if (!window) return note("span: the game window was not found");
+    gWindow = window;
+    if (on && !gSpan) {
+        std::vector<RECT> screens;
+        EnumDisplayMonitors(
+            nullptr, nullptr,
+            [](HMONITOR, HDC, LPRECT r, LPARAM l) -> BOOL {
+                reinterpret_cast<std::vector<RECT>*>(l)->push_back(*r);
+                return TRUE;
+            },
+            reinterpret_cast<LPARAM>(&screens)
+        );
+        std::sort(screens.begin(), screens.end(), [](RECT const& a, RECT const& b) { return a.left < b.left; });
+        if (screens.size() < 2) return note("span: only {} screen(s): nothing to span", screens.size());
+        RECT current;
+        GetWindowRect(window, &current);
+        POINT middle{(current.left + current.right) / 2, (current.top + current.bottom) / 2};
+        size_t first = 0; // player 1's screen: the one the window is on
+        for (size_t i = 0; i < screens.size(); ++i)
+            if (PtInRect(&screens[i], middle)) first = i;
+        size_t second = first + 1 < screens.size() ? first + 1 : first - 1; // player 2's: the next one to the right, or left
+        gScreens[0]   = screens[first];
+        gScreens[1]   = screens[second];
+        UnionRect(&gSpanRect, &gScreens[0], &gScreens[1]);
+        gSavedRect      = current;
+        gSavedStyle     = GetWindowLongPtrW(window, GWL_STYLE);
+        gSavedMaximized = IsZoomed(window);
+        if (!gOldProc) gOldProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&spanProc)));
+        gSpan = true;
+        if (gSavedMaximized) ShowWindow(window, SW_RESTORE);
+        SetWindowLongPtrW(window, GWL_STYLE, (gSavedStyle & ~(WS_CAPTION | WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX)) | WS_POPUP);
+        SetWindowPos(window, HWND_TOP, gSpanRect.left, gSpanRect.top, gSpanRect.right - gSpanRect.left,
+                     gSpanRect.bottom - gSpanRect.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        RECT now;
+        GetWindowRect(window, &now);
+        note("span: screens {}x{} at {},{} (player 1) and {}x{} at {},{} (player 2); the window is now {}x{} at {},{}",
+             gScreens[0].right - gScreens[0].left, gScreens[0].bottom - gScreens[0].top, gScreens[0].left, gScreens[0].top,
+             gScreens[1].right - gScreens[1].left, gScreens[1].bottom - gScreens[1].top, gScreens[1].left, gScreens[1].top,
+             now.right - now.left, now.bottom - now.top, now.left, now.top);
+    } else if (!on && gSpan) {
+        gSpan = false;
+        SetWindowLongPtrW(window, GWL_STYLE, gSavedStyle);
+        SetWindowPos(window, HWND_NOTOPMOST, gSavedRect.left, gSavedRect.top, gSavedRect.right - gSavedRect.left,
+                     gSavedRect.bottom - gSavedRect.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        if (gSavedMaximized) ShowWindow(window, SW_MAXIMIZE);
+        note("span: the window is back on one screen");
+    }
+}
+
+// ClientInstance::setViewportInfo: while the window spans, players 1 and 2 get their screen's rectangle.
+static void setViewportDetour(void* self, mce::ViewportInfo const& info) {
+    auto original = reinterpret_cast<void (*)(void*, mce::ViewportInfo const&)>(gCfg["setViewportInfo"].origin);
+    int  sub      = -1;
+    if (auto client = ll::service::getClientInstance())
+        for (auto& [id, other] : client->getMinecraftGame().getClientInstanceMap())
+            if (other && other.get() == self) sub = int(id);
+    static int logged = 0;
+    if (logged < 60) {
+        ++logged;
+        note("viewport: player {} asked for size {} x {} offset {} , {}", sub + 1, info.size->x, info.size->y, info.offset->x,
+             info.offset->y);
+    }
+    if (!gSpan || (sub != 0 && sub != 1)) return original(self, info);
+    auto&               screen = gScreens[sub];
+    float               width = float(screen.right - screen.left), height = float(screen.bottom - screen.top);
+    float               total = float(gSpanRect.bottom - gSpanRect.top);
+    float               x     = float(screen.left - gSpanRect.left), y = float(screen.top - gSpanRect.top);
+    mce::ViewportInfo   changed = info;
+    changed.size->x             = width;
+    changed.size->y             = height;
+    changed.offset->x           = x;
+    changed.offset->y           = gViewportFromTop ? y : total - y - height;
+    original(self, changed);
+}
 
 // Gamepads are sorted into players when they connect, which happens before enable(), so hook as early as possible.
 // While AppPlatform is being constructed its vtable pointer still moves from base to derived class, so re-hook
@@ -1767,6 +1898,7 @@ bool MyMod::enable() {
     }
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
+    hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
     ll::thread::ClientThreadExecutor::getDefault().execute(pollTrigger);
     note("SplitScreenMod enabled ({} hooks)", gHooks.size());
     return true;
