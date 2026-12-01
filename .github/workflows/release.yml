@@ -5,7 +5,7 @@ on:
   
 jobs:
   build:
-    runs-on: windows-2022 # Visual Studio 2022: the Visual Studio 2026 images (windows-latest, windows-2025) need Clang 22
+    runs-on: windows-latest
     strategy:
       matrix:
         target_type:
@@ -29,12 +29,6 @@ jobs:
         uses: ZhongRuoyu/setup-llvm@v0
         with:
           llvm-version: 22
-
-      # xmake prefers the Clang bundled with Visual Studio (19.1.5, too old for LeviLamina) over the runner's LLVM 20.1.8:
-      # the bundled one is moved out of the way.
-      - run: |
-          $bundled = "C:/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/Llvm"
-          if (Test-Path $bundled) { Rename-Item $bundled "Llvm-unused" }
 
       - run: |
           xmake repo -u
