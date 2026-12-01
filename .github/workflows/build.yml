@@ -28,7 +28,7 @@ jobs:
       # The runner's preinstalled LLVM is used; installing LLVM 22 every run took over a minute.
       - run: |
           clang-cl --version
-          & "C:Program Fileslvmbinang-cl.exe" --version
+          & "C:/Program Files/LLVM/bin/clang-cl.exe" --version
 
       - run: |
           xmake repo -u
