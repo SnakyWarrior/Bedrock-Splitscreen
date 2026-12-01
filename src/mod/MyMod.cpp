@@ -328,9 +328,11 @@ static void popIfTop(Stack const& stack, std::string_view name) {
 
 static void dumpPlayers(IMinecraftGame& game);
 static void spanMonitors(bool on);
+static void signInTest(int options);
 static std::atomic_bool gViewportFromTop = true;
 
 static void runTrigger(std::string const& cmd, int arg) {
+    if (cmd == "signin") return signInTest(arg); // experiment: sign in another Xbox account (0: with the account picker)
     auto client = ll::service::getClientInstance();
     if (!client) return note("trigger {}: no client instance", cmd);
     auto& game = client->getMinecraftGame();
@@ -880,6 +882,45 @@ MyMod& MyMod::getInstance() {
 
 static std::atomic_bool      gPlatformHooked = false;
 static auto fn(auto f) { return reinterpret_cast<ll::memory::FuncPtr>(f); }
+
+// ---- Experiment: can a second Xbox account be signed in through the Game Development Kit? ----
+// XUserAddAsync(None) shows the account picker (the default user is added silently otherwise). The result is only
+// logged: who signed in, and whether the account differs from the one the game uses.
+static void signInTest(int options) {
+    std::thread([options] {
+        HMODULE runtime = GetModuleHandleW(L"XGameRuntime.dll");
+        if (!runtime) runtime = LoadLibraryW(L"XGameRuntime.dll");
+        if (!runtime) return note("signin: XGameRuntime.dll is not loaded");
+        auto add       = reinterpret_cast<long (*)(int, void*)>(GetProcAddress(runtime, "XUserAddAsync"));
+        auto addResult = reinterpret_cast<long (*)(void*, void**)>(GetProcAddress(runtime, "XUserAddResult"));
+        auto status    = reinterpret_cast<long (*)(void*, int)>(GetProcAddress(runtime, "XAsyncGetStatus"));
+        auto gamertag  = reinterpret_cast<long (*)(void*, int, size_t, char*, size_t*)>(GetProcAddress(runtime, "XUserGetGamertag"));
+        auto localId   = reinterpret_cast<long (*)(void*, uint64_t*)>(GetProcAddress(runtime, "XUserGetLocalId"));
+        auto isGuest   = reinterpret_cast<long (*)(void*, bool*)>(GetProcAddress(runtime, "XUserGetIsGuest"));
+        note("signin: XUserAddAsync {} XUserAddResult {} XAsyncGetStatus {} XUserGetGamertag {} XUserGetLocalId {}", bool(add),
+             bool(addResult), bool(status), bool(gamertag), bool(localId));
+        if (!add || !addResult || !status) return;
+        alignas(8) unsigned char block[64] = {}; // XAsyncBlock: queue, context, callback, 32 bytes of its own
+        long hr = add(options, block);
+        note("signin: XUserAddAsync({}) started: 0x{:X}", options, unsigned(hr));
+        if (hr < 0) return;
+        hr = status(block, 1); // waits for the account picker
+        void* user = nullptr;
+        long  got  = hr >= 0 ? addResult(block, &user) : hr;
+        note("signin: finished: status 0x{:X}, result 0x{:X}, user {}", unsigned(hr), unsigned(got), user);
+        if (got < 0 || !user) return;
+        for (int kind = 0; kind <= 3 && gamertag; ++kind) { // classic, modern, modern with suffix, unique modern
+            char   text[128] = {};
+            size_t used      = 0;
+            long   r         = gamertag(user, kind, sizeof text, text, &used);
+            note("signin: gamertag kind {}: 0x{:X} \"{}\"", kind, unsigned(r), text);
+        }
+        uint64_t id = 0;
+        if (localId && localId(user, &id) >= 0) note("signin: local id {}", id);
+        bool guest = false;
+        if (isGuest && isGuest(user, &guest) >= 0) note("signin: guest {}", guest);
+    }).detach();
+}
 
 // ---- Two monitors: the game window spans two screens, and players 1 and 2 each get one of them ----
 // The window is made as big as the two screens together (the game keeps it at the size of one screen otherwise),
