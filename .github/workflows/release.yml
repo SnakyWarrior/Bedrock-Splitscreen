@@ -5,7 +5,7 @@ on:
   
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2025 # Visual Studio 2022: the Visual Studio 2026 image (windows-latest from Dec 2026) needs Clang 22
     strategy:
       matrix:
         target_type:
