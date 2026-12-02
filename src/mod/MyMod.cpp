@@ -1208,22 +1208,23 @@ using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 static ll::memory::FuncPtr gGetId = nullptr;
 // XUserGetId(user, uint64_t* xuid)
 static std::atomic<uint64_t> gRealXuid{0};
-static ll::memory::FuncPtr   gGetTag = nullptr;
-// XUserGetGamertag(user, kind, bufferSize, buffer, size_t* used): the own gamertag for every kind
-static uint64_t gamertagDetour(uint64_t user, uint64_t kind, uint64_t size, uint64_t buffer, uint64_t used) {
-    auto hr = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(gGetTag)(user, kind, size, buffer, used);
-    if (!gActive || int32_t(hr) < 0 || !buffer || size == 0 || gGamertag.empty()) return hr;
-    auto length = std::min<size_t>(gGamertag.size(), size_t(size) - 1);
-    std::memcpy(reinterpret_cast<char*>(buffer), gGamertag.data(), length);
-    reinterpret_cast<char*>(buffer)[length] = 0;
-    if (used) *reinterpret_cast<size_t*>(used) = length + 1;
-    return hr;
+// XUserGetLocalId(user, uint64_t* id): LeviLauncher names the signed-in player in the menu from this id (its cache
+// Cache/gamertags.json lists id -> gamertag), so the id the cache knows for the own gamertag is given.
+static ll::memory::FuncPtr gGetLocalId = nullptr;
+static uint64_t            gOwnLocalId = 0;
+static void findOwnLocalId() {
+    auto cache = MyMod::getInstance().getSelf().getModDir().parent_path().parent_path().parent_path().parent_path() / "Cache" / "gamertags.json";
+    std::ifstream in(cache);
+    std::string   text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto          at = text.find("\"" + gGamertag + "\"");
+    if (at == std::string::npos) return;
+    auto open = text.rfind('"', text.rfind('"', text.rfind(':', at)  - 1) - 1); // the opening quote of the key
+    gOwnLocalId = std::strtoull(text.c_str() + open + 1, nullptr, 10);
+    note("account: the launcher knows {} as local id {}", gGamertag, gOwnLocalId);
 }
-static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    auto hr = reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
-    if (!gActive || !b || int32_t(hr) < 0) return hr;
-    if (auto real = *reinterpret_cast<uint64_t*>(b); real != gXuid) gRealXuid = real;
-    *reinterpret_cast<uint64_t*>(b) = gXuid;
+static uint64_t localIdDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
+    auto hr = reinterpret_cast<Fn4>(gGetLocalId)(user, out, c, d);
+    if (gActive && gOwnLocalId && out && int32_t(hr) >= 0) *reinterpret_cast<uint64_t*>(out) = gOwnLocalId;
     return hr;
 }
 
@@ -1404,7 +1405,8 @@ static void install() {
         login();
         return;
     }
-    bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0xA0), &gamertagDetour, &gGetTag)
+    findOwnLocalId();
+    bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0x48), &localIdDetour, &gGetLocalId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
               && hookFn(findWrapper(kUserGuid, 0xC0), &sizeDetour, &gSizeOrig) && hookFn(findWrapper(kUserGuid, 0xC8), &resultDetour, &gResultOrig);
     if (auto lib = GetModuleHandleA("libHttpClient.dll"))
