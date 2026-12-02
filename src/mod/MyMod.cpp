@@ -1208,6 +1208,17 @@ using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 static ll::memory::FuncPtr gGetId = nullptr;
 // XUserGetId(user, uint64_t* xuid)
 static std::atomic<uint64_t> gRealXuid{0};
+static ll::memory::FuncPtr   gGetTag = nullptr;
+// XUserGetGamertag(user, kind, bufferSize, buffer, size_t* used): the own gamertag for every kind
+static uint64_t gamertagDetour(uint64_t user, uint64_t kind, uint64_t size, uint64_t buffer, uint64_t used) {
+    auto hr = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(gGetTag)(user, kind, size, buffer, used);
+    if (!gActive || int32_t(hr) < 0 || !buffer || size == 0 || gGamertag.empty()) return hr;
+    auto length = std::min<size_t>(gGamertag.size(), size_t(size) - 1);
+    std::memcpy(reinterpret_cast<char*>(buffer), gGamertag.data(), length);
+    reinterpret_cast<char*>(buffer)[length] = 0;
+    if (used) *reinterpret_cast<size_t*>(used) = length + 1;
+    return hr;
+}
 static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     auto hr = reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
     if (!gActive || !b || int32_t(hr) < 0) return hr;
@@ -1393,7 +1404,7 @@ static void install() {
         login();
         return;
     }
-    bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId)
+    bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0xA0), &gamertagDetour, &gGetTag)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
               && hookFn(findWrapper(kUserGuid, 0xC0), &sizeDetour, &gSizeOrig) && hookFn(findWrapper(kUserGuid, 0xC8), &resultDetour, &gResultOrig);
     if (auto lib = GetModuleHandleA("libHttpClient.dll"))
