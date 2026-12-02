@@ -1476,6 +1476,8 @@ struct SlotAccount {
     std::string                                                 mcToken; // Minecraft services "MCToken ..." from session/start
 };
 // Which split-screen player (sub id) a slot account plays as, so its world-entry token can be its own.
+static std::mutex  gSessionBodyLock;
+static std::string gSessionBody; // the game's own session/start request (its device block and PlayFab ticket)
 static std::mutex                                     gSlotSubLock;
 static std::map<int, std::shared_ptr<SlotAccount>>    gSlotForSub;
 static std::mutex                            gSlotLock;
@@ -1767,8 +1769,6 @@ static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersL
     return reinterpret_cast<int (*)(void*, wchar_t const*, uint32_t, void*, uint32_t, uint32_t, uintptr_t)>(gWhSend)(request, headers, headersLength, optional, optionalLength, total,
                                                                                                                     context);
 }
-static std::mutex  gSessionBodyLock;
-static std::string gSessionBody; // the game's own session/start request (its device block and PlayFab ticket)
 static int whWriteDetour(void* request, void* data, uint32_t size, uint32_t* written) {
     rewriteBody(data, size);
     if (data && size && size < 8192) {
