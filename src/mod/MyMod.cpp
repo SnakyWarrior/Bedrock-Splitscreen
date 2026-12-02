@@ -388,6 +388,7 @@ static bool menuOpen(int sub) {
 }
 static void          startJoin(IMinecraftGame& game, int slot);
 static void          freeFirstPad(IMinecraftGame& game, void* pad);
+static void restoreFirstController(IMinecraftGame& game);
 static void*         firstPlayerPad();
 static std::atomic_bool  gFirstHasPad = false; // player 1 has a controller, for the pause menu (poll loop)
 static Player*       serverPlayer(SubClientId sub);
@@ -768,20 +769,12 @@ static void pollTrigger() {
         auto it      = clients.find(SubClientId(sub));
         return it != clients.end() && it->second && it->second->getTopScreenName().find("hud_screen") != std::string::npos;
     };
-    static bool askedFirst = false; // once per world
-    if (!gInWorld) askedFirst = false;
-    if (!askedFirst && worldTicks >= 60 && seesHud(0)) { // a controller already on player 1 asks who it is for
-        askedFirst = true;
-        // (a menu on player 1 would hide every other player's part of the screen while it is open)
-        void* pad = nullptr;
-        if (auto handler = controllerHandler()) {
-            std::lock_guard lock(*handler->mPlayerInputsLock);
-            auto&           inputs = *handler->mPlayerInputs;
-            if (inputs.contains(0))
-                if (auto pads = gamepadsOf(inputs.at(0)); !pads.empty()) pad = pads.front();
-        }
-        if (pad) freeFirstPad(client->getMinecraftGame(), pad);
-    }
+    // The first controller is player 1's, as in the game: it works in the menus and in the world. It is freed from the
+    // pause menu's button or the Split screen menu to play as someone else, and it comes back to player 1 whenever no
+    // world is open (even if it was given to another player or freed), so it works in the main menu too.
+    static int outsideTicks = 0;
+    outsideTicks            = gInWorld ? 0 : outsideTicks + 1;
+    if (client && !gInWorld && outsideTicks % 20 == 10) restoreFirstController(client->getMinecraftGame());
     if (gFreshSub >= 0 && client) {
         static int hidden = -1; // the stand-in is hidden as soon as it is in the world
         auto standIn = serverPlayer(SubClientId(gFreshSub));
@@ -1270,6 +1263,28 @@ static void moveController(IMinecraftGame& game, int from, int to, bool announce
     auto clients = game.getClientInstanceMap();
     if (auto c = clientWithController(clients, to)) fireConnection(*c, true, to);
     if (auto c = clientWithController(clients, from); c && announceLoss) fireConnection(*c, false, from);
+}
+
+// Outside a world player 1 has a controller if there is one: when player 1's slot has none and another slot has, that
+// controller goes to player 1.
+static void restoreFirstController(IMinecraftGame& game) {
+    auto handler = controllerHandler();
+    if (!handler) return;
+    int from = -1;
+    {
+        std::unique_lock lock(*handler->mPlayerInputsLock, std::try_to_lock);
+        if (!lock) return;
+        auto& inputs = *handler->mPlayerInputs;
+        if (!inputs.contains(0) || !gamepadsOf(inputs.at(0)).empty()) return;
+        for (auto& [id, input] : inputs)
+            if (id > 0 && !gamepadsOf(input).empty()) {
+                from = id;
+                break;
+            }
+    }
+    if (from < 0) return;
+    note("controller {} goes back to player 1 (no world is open)", from);
+    moveController(game, from, 0, false);
 }
 
 // The controller in slot `from` gets a slot of its own; the game then shows its "press to join" prompt.

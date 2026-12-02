@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The first controller is player 1's when a world opens (it used to wait for Start to choose a player). It comes back to player 1 whenever no world is open, even if it was given to another player or freed, so it works in the main menu.
+
 ### Added
 
 - `askAccount` in the mod's `config.json` (off by default): the game shows Windows' Xbox sign-in window at start, so each game instance can use its own account instead of the Xbox app's.
