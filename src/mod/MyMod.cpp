@@ -1813,14 +1813,11 @@ static uint64_t dupDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
 static uint64_t closeDetour(uint64_t user, uint64_t b, uint64_t c, uint64_t d) {
     return slotFor(user) ? 0 : reinterpret_cast<Fn4>(gCloseOrig)(user, b, c, d);
 }
-// XUserCompare(user1, user2, int* result): a slot handle compares equal only to itself
-static uint64_t compareDetour(uint64_t a, uint64_t b, uint64_t out, uint64_t d) {
-    auto slotA = slotFor(a), slotB = slotFor(b);
-    if ((slotA || slotB) && out) {
-        *reinterpret_cast<int*>(out) = a == b ? 0 : 1;
-        return 0;
-    }
-    return reinterpret_cast<Fn4>(gCompareOrig)(a, b, out, d);
+// int32_t XUserCompare(user1, user2): <0, 0 or >0. A slot handle is equal only to itself (answering "equal" made the
+// game give the slot account's controller to player 1, whose real user it was compared with).
+static uint64_t compareDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    if (slotFor(a) || slotFor(b)) return a == b ? 0 : static_cast<uint64_t>(int64_t(a < b ? -1 : 1));
+    return reinterpret_cast<Fn4>(gCompareOrig)(a, b, c, d);
 }
 // XUserGetIsGuest(user, bool* out): a slot account is a real, signed-in Microsoft account, never a guest
 static uint64_t guestDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
@@ -2377,7 +2374,11 @@ static void signInController(SubClientId owner, int controller) {
             // identity baked in, so it leaves and rejoins (as on a real Xbox, signing in happens before the player
             // appears), now picking up the just-connected account.
             ll::thread::ClientThreadExecutor::getDefault().executeAfter(
-                [owner, controller] { rejoinAs(owner, controller, int(owner)); },
+                [owner, controller, device] {
+                    int slot = slotOfDevice(device); // where the game put the controller now
+                    note("account: the signed-in controller is in slot {} (was {})", slot, controller);
+                    rejoinAs(owner, slot >= 0 ? slot : controller, int(owner));
+                },
                 std::chrono::milliseconds(800)
             );
         });
