@@ -25,6 +25,8 @@
 #include <Windows.h>
 #include <shellapi.h>
 #include <winhttp.h>
+
+#include "third_party/WebView2.h"
 #include <intrin.h>
 
 #include <fmt/format.h>
@@ -1149,56 +1151,197 @@ static std::string relyingParty(std::string_view url) {
     return std::string(url.substr(0, scheme)) + "://" + std::string(host) + "/";
 }
 
-// Signs the account in: a code to enter at microsoft.com/link (copied to the clipboard, the page opens in the browser).
+// The sign-in worked: keeps the account and shows which one it is.
+static bool finishLogin(std::string const& refresh) {
+    {
+        std::lock_guard lock(gLock);
+        gRefresh = refresh;
+        gUserToken.clear();
+        gXsts.clear();
+    }
+    if (xsts("http://xboxlive.com", true).empty()) return false;
+    {
+        std::lock_guard lock(gLock);
+        save();
+    }
+    note("account: signed in as {} (xuid {}): restart the game to use it", gGamertag, gXuid);
+    MessageBoxA(nullptr, fmt::format("Signed in as {}.\n\nRestart the game to use this account.", gGamertag).c_str(), "Split screen mod: sign in",
+                MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+    return true;
+}
+
+// ---- Sign-in in a window of the game: Microsoft's page in WebView2; its redirect to oauth20_desktop.srf carries the code ----
+// (Microsoft only accepts that address for this client, so an outside browser cannot hand the code back.)
+static constexpr wchar_t const* kRedirect = L"https://login.live.com/oauth20_desktop.srf";
+
+template <class Interface, class... Args> struct Handler : Interface {
+    std::function<HRESULT(Args...)> fn;
+    std::atomic<ULONG>              refs{1};
+    explicit Handler(std::function<HRESULT(Args...)> f) : fn(std::move(f)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        if (id == __uuidof(Interface) || id == __uuidof(IUnknown)) {
+            *out = this;
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        auto left = --refs;
+        if (!left) delete this;
+        return left;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(Args... args) override { return fn(args...); }
+};
+template <class Interface, class... Args> static Interface* handler(std::function<HRESULT(Args...)> fn) { return new Handler<Interface, Args...>(std::move(fn)); }
+
+static std::wstring gWebCode;
+static HWND         gWebWindow = nullptr;
+static ICoreWebView2Controller* gWebController = nullptr;
+
+static LRESULT CALLBACK webProc(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_SIZE && gWebController) {
+        RECT bounds;
+        GetClientRect(window, &bounds);
+        gWebController->put_Bounds(bounds);
+    }
+    if (message == WM_DESTROY) PostQuitMessage(0);
+    return DefWindowProcW(window, message, w, l);
+}
+
+// Returns the authorization code ("" when the window was closed, failed or WebView2 is missing); `available` tells if WebView2 started.
+static std::string webCode(bool& available) {
+    available = false;
+    HMODULE loader = LoadLibraryW(L"WebView2Loader.dll");
+    auto    create = loader ? reinterpret_cast<decltype(&CreateCoreWebView2EnvironmentWithOptions)>(GetProcAddress(loader, "CreateCoreWebView2EnvironmentWithOptions")) : nullptr;
+    if (!create) return {};
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    WNDCLASSW cls{};
+    cls.lpfnWndProc   = webProc;
+    cls.hInstance     = GetModuleHandleW(nullptr);
+    cls.lpszClassName = L"SplitScreenModSignIn";
+    cls.hCursor       = LoadCursorW(nullptr, IDC_ARROW);
+    RegisterClassW(&cls);
+    gWebWindow = CreateWindowW(cls.lpszClassName, L"Sign in to Minecraft", WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 520, 720, nullptr, nullptr,
+                               cls.hInstance, nullptr);
+    gWebCode.clear();
+    auto folder = (MyMod::getInstance().getSelf().getModDir() / "webview").wstring();
+    std::wstring url = L"https://login.live.com/oauth20_authorize.srf?client_id=0000000048183522&response_type=code&prompt=login"
+                       L"&scope=service::user.auth.xboxlive.com::MBI_SSL&redirect_uri=https%3A%2F%2Flogin.live.com%2Foauth20_desktop.srf";
+    bool started = false;
+    HRESULT hr = create(nullptr, folder.c_str(), nullptr,
+        handler<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler, HRESULT, ICoreWebView2Environment*>([&, url](HRESULT result, ICoreWebView2Environment* env) -> HRESULT {
+            if (FAILED(result) || !env) return PostMessageW(gWebWindow, WM_CLOSE, 0, 0), S_OK;
+            env->CreateCoreWebView2Controller(
+                gWebWindow, handler<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler, HRESULT, ICoreWebView2Controller*>([&, url](HRESULT r2, ICoreWebView2Controller* controller) -> HRESULT {
+                    if (FAILED(r2) || !controller) return PostMessageW(gWebWindow, WM_CLOSE, 0, 0), S_OK;
+                    started        = true;
+                    gWebController = controller;
+                    controller->AddRef();
+                    RECT bounds;
+                    GetClientRect(gWebWindow, &bounds);
+                    controller->put_Bounds(bounds);
+                    ICoreWebView2* web = nullptr;
+                    controller->get_CoreWebView2(&web);
+                    EventRegistrationToken token;
+                    web->add_NavigationStarting(
+                        handler<ICoreWebView2NavigationStartingEventHandler, ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs*>([](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                            LPWSTR raw = nullptr;
+                            args->get_Uri(&raw);
+                            std::wstring uri = raw ? raw : L"";
+                            CoTaskMemFree(raw);
+                            if (uri.rfind(kRedirect, 0) == 0) {
+                                args->put_Cancel(TRUE);
+                                auto at = uri.find(L"code=");
+                                if (at != std::wstring::npos) {
+                                    auto end = uri.find(L'&', at);
+                                    gWebCode = uri.substr(at + 5, end == std::wstring::npos ? end : end - at - 5);
+                                }
+                                PostMessageW(gWebWindow, WM_CLOSE, 0, 0);
+                            }
+                            return S_OK;
+                        }),
+                        &token);
+                    web->Navigate(url.c_str());
+                    return S_OK;
+                }));
+            return S_OK;
+        }));
+    if (FAILED(hr)) {
+        DestroyWindow(gWebWindow);
+        return {};
+    }
+    MSG message;
+    while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+        TranslateMessage(&message);
+        DispatchMessageW(&message);
+    }
+    available = started;
+    if (gWebController) gWebController->Release(), gWebController = nullptr;
+    std::string code;
+    for (wchar_t c : gWebCode) code += c < 128 ? char(c) : '?';
+    return code;
+}
+
+static bool webLogin() {
+    bool  available = false;
+    auto  code      = webCode(available);
+    if (!available) return false;
+    if (code.empty()) return note("account: the sign-in window was closed without signing in"), true;
+    auto [status, body] = post(L"login.live.com", L"/oauth20_token.srf",
+                               fmt::format("client_id={}&grant_type=authorization_code&code={}&redirect_uri={}&scope={}", kClient, urlEncode(code),
+                                           urlEncode("https://login.live.com/oauth20_desktop.srf"), urlEncode("service::user.auth.xboxlive.com::MBI_SSL")),
+                               false);
+    auto refresh = jstr(body, "refresh_token");
+    if (status != 200 || refresh.empty()) return note("account: the sign-in code was refused (HTTP {})", status), true;
+    finishLogin(refresh);
+    return true;
+}
+
+// Fallback without WebView2: a code to enter at microsoft.com/link (copied to the clipboard, the page opens in the browser).
+static void deviceLogin() {
+    auto [status, body] = post(L"login.live.com", L"/oauth20_connect.srf",
+                               fmt::format("client_id={}&scope={}&response_type=device_code", kClient, urlEncode("service::user.auth.xboxlive.com::MBI_SSL")), false);
+    auto code = jstr(body, "user_code"), device = jstr(body, "device_code"), page = jstr(body, "verification_uri");
+    if (code.empty() || device.empty()) return note("account: could not start the sign-in (HTTP {})", status);
+    note("account: sign-in code {} at {}", code, page);
+    if (OpenClipboard(nullptr)) {
+        EmptyClipboard();
+        if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, code.size() + 1)) {
+            std::memcpy(GlobalLock(mem), code.c_str(), code.size() + 1);
+            GlobalUnlock(mem);
+            SetClipboardData(CF_TEXT, mem);
+        }
+        CloseClipboard();
+    }
+    ShellExecuteA(nullptr, "open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+    std::thread([code, page] {
+        MessageBoxA(nullptr, fmt::format("Enter the code {} at {} to sign in (the code is in the clipboard).\n\nClose this window when you are done.", code, page).c_str(),
+                    "Split screen mod: sign in", MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+    }).detach();
+    for (int i = 0; i < 180; ++i) {
+        Sleep(5000);
+        auto [st, answer] = post(L"login.live.com", L"/oauth20_token.srf",
+                                 fmt::format("client_id={}&grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code={}", kClient, urlEncode(device)), false);
+        if (auto refresh = jstr(answer, "refresh_token"); st == 200 && !refresh.empty()) {
+            finishLogin(refresh);
+            break;
+        }
+        if (auto error = jstr(answer, "error"); !error.empty() && error != "authorization_pending") {
+            note("account: the sign-in failed: {}", error);
+            break;
+        }
+    }
+}
+
+// Signs the account in: a Microsoft sign-in window of the game (or, without WebView2, a code at microsoft.com/link).
 static void login() {
     static std::atomic<bool> running{false};
     if (running.exchange(true)) return;
     std::thread([] {
-        auto [status, body] = post(L"login.live.com", L"/oauth20_connect.srf",
-                                   fmt::format("client_id={}&scope={}&response_type=device_code", kClient, urlEncode("service::user.auth.xboxlive.com::MBI_SSL")), false);
-        auto code = jstr(body, "user_code"), device = jstr(body, "device_code"), page = jstr(body, "verification_uri");
-        if (code.empty() || device.empty()) return note("account: could not start the sign-in (HTTP {})", status), running = false, void();
-        note("account: sign-in code {} at {}", code, page);
-        if (OpenClipboard(nullptr)) {
-            EmptyClipboard();
-            if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, code.size() + 1)) {
-                std::memcpy(GlobalLock(mem), code.c_str(), code.size() + 1);
-                GlobalUnlock(mem);
-                SetClipboardData(CF_TEXT, mem);
-            }
-            CloseClipboard();
-        }
-        ShellExecuteA(nullptr, "open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
-        std::thread([code, page] {
-            MessageBoxA(nullptr, fmt::format("Enter the code {} at {} to sign in (the code is in the clipboard).\n\nClose this window when you are done.", code, page).c_str(),
-                        "Split screen mod: sign in", MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
-        }).detach();
-        for (int i = 0; i < 180; ++i) {
-            Sleep(5000);
-            auto [st, answer] = post(L"login.live.com", L"/oauth20_token.srf",
-                                     fmt::format("client_id={}&grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code={}", kClient, urlEncode(device)), false);
-            if (auto refresh = jstr(answer, "refresh_token"); st == 200 && !refresh.empty()) {
-                {
-                    std::lock_guard lock(gLock);
-                    gRefresh = refresh;
-                    gUserToken.clear();
-                    gXsts.clear();
-                }
-                if (xsts("http://xboxlive.com", true).empty()) break;
-                {
-                    std::lock_guard lock(gLock);
-                    save();
-                }
-                note("account: signed in as {} (xuid {}): restart the game to use it", gGamertag, gXuid);
-                MessageBoxA(nullptr, fmt::format("Signed in as {}.\n\nRestart the game to use this account.", gGamertag).c_str(), "Split screen mod: sign in",
-                            MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
-                break;
-            }
-            if (auto error = jstr(answer, "error"); !error.empty() && error != "authorization_pending") {
-                note("account: the sign-in failed: {}", error);
-                break;
-            }
-        }
+        if (!webLogin()) deviceLogin();
         running = false;
     }).detach();
 }
