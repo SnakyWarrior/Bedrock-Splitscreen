@@ -74,6 +74,7 @@ The mod writes `config.json` next to itself the first time it runs:
 ```
 
 - `askAccount`: `true` shows the Windows Xbox sign-in window every time the game starts, so you can pick the account (it must own Minecraft). `false` keeps the Xbox app's account.
+- `ownAccount`: `true` signs in with a Microsoft account of this game instance only, not the Xbox app's (which all instances share). The first start shows a code and opens microsoft.com/link: enter the code, then restart the game. The account is saved in `account.json` next to the mod (it holds a sign-in token: do not share it; delete the file to sign in with another account). The game then uses that account's Xbox id, gamertag and tokens for Realms, friends, PlayFab and the profile; the Xbox app's account is not touched.
 
 To change the account while the game runs, outside a world: Settings > Profile > **Sign out** (or **Switch accounts**). The mod shows these buttons, which the game hides on Windows, and the Windows sign-in window appears when the game signs in again.
 
