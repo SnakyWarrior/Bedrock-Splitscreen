@@ -346,6 +346,7 @@ static void dumpPlayers(IMinecraftGame& game);
 static void spanMonitors(bool on);
 static void accountTest();
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
+static void signInController(SubClientId owner, int controller, int saved);
 static std::atomic_bool gViewportFromTop = true;
 
 static void runTrigger(std::string const& cmd, int arg) {
@@ -356,6 +357,14 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "account2") accountTest(); // test: a second Xbox account for the free controller
     if (cmd == "span") spanMonitors(arg != 0);      // test: the game window over two screens
     if (cmd == "spany") gViewportFromTop = arg != 0; // test: which corner the viewports count from
+    if (cmd == "slot") { // test: the player on controller `arg` becomes the first saved split-screen account
+        for (auto& [sub, other] : game.getClientInstanceMap())
+            if (other && other->getControllerId() == arg && sub != SubClientId::PrimaryClient) {
+                note("trigger slot: player {} on controller {} signs in as the first saved account", int(sub) + 1, arg);
+                return signInController(sub, arg, 0);
+            }
+        return note("trigger slot: no split-screen player on controller {}", arg);
+    }
     if (cmd == "join") {
         note("adding player on controller {}", arg);
         game.addSubClientInstanceAndAssociateToUser(arg); // goes through the menu like the game's join prompt
@@ -1417,6 +1426,75 @@ static void login(std::function<void(bool)> done) {
 // A lighter sign-in, through the mod's own browser window, for ANOTHER split-screen player's own account (see
 // signInController, outside this namespace): nothing here is kept or shared with the main account above. `done` gets
 // the account's xuid, gamertag and XBL user token (empty gamertag on failure or cancel).
+// The XBL user token, xuid and gamertag of a Microsoft access token (the end of every slot sign-in).
+static void slotIdentity(std::string const& access, uint64_t& xuid, std::string& gamertag, std::string& userToken) {
+    auto [status, body] = post(L"user.auth.xboxlive.com", L"/user/authenticate",
+                               fmt::format("{{\"Properties\":{{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\","
+                                           "\"RpsTicket\":\"t={}\"}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}}",
+                                           access),
+                               true);
+    userToken = status == 200 ? jstr(body, "Token") : std::string{};
+    if (userToken.empty()) return note("account: the Xbox Live user token failed (HTTP {})", status);
+    std::tie(status, body) = post(L"xsts.auth.xboxlive.com", L"/xsts/authorize",
+                                  fmt::format("{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},"
+                                              "\"RelyingParty\":\"http://xboxlive.com\",\"TokenType\":\"JWT\"}}",
+                                              userToken),
+                                  true);
+    if (status == 200) {
+        gamertag = jstr(body, "gtg");
+        auto xid = jstr(body, "xid");
+        xuid     = xid.empty() ? 0 : std::strtoull(xid.c_str(), nullptr, 10);
+    }
+    if (gamertag.empty()) note("account: the Xbox gamertag lookup failed (HTTP {})", status);
+}
+
+// Split-screen players' accounts, kept like the accounts of a console: players.txt next to the mod, one per line
+// (xuid, gamertag, refresh token, tab separated). The file holds sign-in tokens: it must not be shared.
+struct SavedSlot {
+    uint64_t    xuid = 0;
+    std::string gamertag, refresh;
+};
+static std::mutex gSavedLock;
+static std::filesystem::path savedFile() { return MyMod::getInstance().getSelf().getModDir() / "players.txt"; }
+static std::vector<SavedSlot> savedSlots() {
+    std::lock_guard        lock(gSavedLock);
+    std::vector<SavedSlot> out;
+    std::ifstream          in(savedFile());
+    for (std::string line; std::getline(in, line);) {
+        auto a = line.find('\t'), b = a == std::string::npos ? a : line.find('\t', a + 1);
+        if (b == std::string::npos) continue;
+        out.push_back({std::strtoull(line.substr(0, a).c_str(), nullptr, 10), line.substr(a + 1, b - a - 1), line.substr(b + 1)});
+    }
+    return out;
+}
+static void saveSlot(SavedSlot const& slot) {
+    auto all = savedSlots();
+    std::erase_if(all, [&](SavedSlot const& s) { return s.xuid == slot.xuid; });
+    all.insert(all.begin(), slot); // the latest first
+    std::lock_guard lock(gSavedLock);
+    std::ofstream   out(savedFile(), std::ios::trunc);
+    for (auto& s : all) out << s.xuid << '\t' << s.gamertag << '\t' << s.refresh << '\n';
+}
+// A saved account signed in again from its refresh token (no window). `done` as signInForSlot's.
+static void signInSaved(SavedSlot saved, std::function<void(uint64_t xuid, std::string gamertag, std::string userToken)> done) {
+    std::thread([saved, done = std::move(done)] {
+        auto [status, body] = post(L"login.live.com", L"/oauth20_token.srf",
+                                   fmt::format("client_id={}&grant_type=refresh_token&scope={}&refresh_token={}", kClient,
+                                               urlEncode("service::user.auth.xboxlive.com::MBI_SSL"), urlEncode(saved.refresh)),
+                                   false);
+        auto        access = jstr(body, "access_token");
+        uint64_t    xuid   = 0;
+        std::string gamertag, userToken;
+        if (status != 200 || access.empty()) note("account: {} could not sign in again (HTTP {}): sign in with the window", saved.gamertag, status);
+        else {
+            if (auto renewed = jstr(body, "refresh_token"); !renewed.empty()) saved.refresh = renewed;
+            slotIdentity(access, xuid, gamertag, userToken);
+            if (!gamertag.empty()) saveSlot({xuid, gamertag, saved.refresh});
+        }
+        if (done) done(xuid, gamertag, userToken);
+    }).detach();
+}
+
 static void signInForSlot(std::function<void(uint64_t xuid, std::string gamertag, std::string userToken)> done) {
     std::thread([done = std::move(done)] {
         bool        available = false;
@@ -1434,26 +1512,8 @@ static void signInForSlot(std::function<void(uint64_t xuid, std::string gamertag
             auto access = jstr(body, "access_token");
             if (status != 200 || access.empty()) note("account: the sign-in code was refused (HTTP {})", status);
             else {
-                std::tie(status, body) = post(L"user.auth.xboxlive.com", L"/user/authenticate",
-                                              fmt::format("{{\"Properties\":{{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\","
-                                                          "\"RpsTicket\":\"t={}\"}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}}",
-                                                          access),
-                                              true);
-                userToken = status == 200 ? jstr(body, "Token") : std::string{};
-                if (userToken.empty()) note("account: the Xbox Live user token failed (HTTP {})", status);
-                else {
-                    std::tie(status, body) = post(L"xsts.auth.xboxlive.com", L"/xsts/authorize",
-                                                  fmt::format("{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},"
-                                                              "\"RelyingParty\":\"http://xboxlive.com\",\"TokenType\":\"JWT\"}}",
-                                                              userToken),
-                                                  true);
-                    if (status == 200) {
-                        gamertag  = jstr(body, "gtg");
-                        auto xid  = jstr(body, "xid");
-                        xuid      = xid.empty() ? 0 : std::strtoull(xid.c_str(), nullptr, 10);
-                    }
-                    if (gamertag.empty()) note("account: the Xbox gamertag lookup failed (HTTP {})", status);
-                }
+                slotIdentity(access, xuid, gamertag, userToken);
+                if (auto refresh = jstr(body, "refresh_token"); !gamertag.empty() && !refresh.empty()) saveSlot({xuid, gamertag, refresh});
             }
         }
         if (done) done(xuid, gamertag, userToken);
@@ -2574,7 +2634,7 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
 // window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
 // (see account::own::SlotAccount): every XUser function the game might call on it is covered there.
-static void signInController(SubClientId owner, int controller) {
+static void signInController(SubClientId owner, int controller, int saved = -1) {
     if (auto c = ll::service::getClientInstance()) traceUserManager(c->getMinecraftGame());
     // The temporary player already left (see offerPicker's Kind::LoginXbox); bring them back as themselves if this
     // does not end in a successful sign-in.
@@ -2583,7 +2643,12 @@ static void signInController(SubClientId owner, int controller) {
         note("account: a split-screen player's own account is not available right now");
         return rejoin();
     }
-    account::own::signInForSlot([owner, controller, rejoin](uint64_t xuid, std::string gamertag, std::string userToken) {
+    auto signIn = [saved](std::function<void(uint64_t, std::string, std::string)> done) {
+        auto all = account::own::savedSlots();
+        if (saved >= 0 && saved < int(all.size())) account::own::signInSaved(all[saved], std::move(done));
+        else account::own::signInForSlot(std::move(done));
+    };
+    signIn([owner, controller, rejoin](uint64_t xuid, std::string gamertag, std::string userToken) {
         ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, xuid, gamertag, userToken, rejoin] {
             if (gamertag.empty()) {
                 note("account: no account was signed in for this player");
