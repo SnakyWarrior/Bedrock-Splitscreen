@@ -18,10 +18,13 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include <Windows.h>
+#include <shellapi.h>
+#include <winhttp.h>
 #include <intrin.h>
 
 #include <fmt/format.h>
@@ -1001,87 +1004,333 @@ static void showSignOutRow() {
     note("account: Settings > Account shows the sign-out row (patched rva {:X})", reinterpret_cast<uintptr_t>(found) - gameBase());
 }
 
-// Research: every call of the game's XUser functions with its arguments, result and the memory the second argument
-// points to afterwards, to learn what each function is and what a stand-in user has to answer.
-template <size_t N> struct UserTrace {
-    static inline ll::memory::FuncPtr orig = nullptr;
-    static inline uint16_t            slot = 0;
-    static inline uintptr_t           rva  = 0;
-    static uint64_t detour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-        auto     fn  = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t)>(orig);
-        uint64_t ret = fn(a, b, c, d);
-        static std::atomic<int> count{0};
-        if (++count <= 25) {
-            std::string dump;
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (b > 0x10000 && VirtualQuery(reinterpret_cast<void*>(b), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_NOACCESS)
-                && reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize >= b + 16) {
-                auto* q = reinterpret_cast<uint8_t const*>(b);
-                for (int i = 0; i < 16; ++i) dump += fmt::format("{:02X}", q[i]);
-                dump += " \"";
-                for (int i = 0; i < 16; ++i) dump += (q[i] >= 32 && q[i] < 127) ? char(q[i]) : '.';
-                dump += "\"";
-            }
-            note("account: user fn slot {:X} (rva {:X}) #{}: a={:X} b={:X} c={:X} d={:X} -> {:X}  [b: {}]", slot, rva, int(count), a, b, c, d, ret, dump);
-        }
-        return ret;
-    }
+// ---- Own account: a Microsoft account signed in through the browser, not tied to the Xbox app ----
+// The Game Runtime's sign-in is shared by the whole PC (the Xbox app's account), so every instance would have the same
+// account. With "ownAccount" in config.json the game gets a stand-in user instead: its Xbox id comes from the account that
+// was signed in with a code at microsoft.com/link (saved in account.json next to the mod), and the Xbox tokens the game
+// asks for (PlayFab, Realms, Xbox Live...) are made from that account. The real user is still created (the game's own
+// asynchronous calls need one) but everything the game learns about the user is the stand-in's.
+namespace own {
+static constexpr char const* kClient = "00000000441cc96b"; // the public client id of Minecraft's sign-in (as launchers use)
+static std::mutex            gLock;
+static std::string           gRefresh, gGamertag, gUserToken;
+static uint64_t              gXuid       = 0;
+static int64_t               gUserTokenAt = 0;
+struct Cached {
+    std::string header;
+    int64_t     at = 0;
 };
-template <size_t... I> static void traceUserFns(std::index_sequence<I...>, uint16_t const* slots) {
-    auto one = [&](auto idx) {
-        constexpr size_t N = decltype(idx)::value;
-        for (auto fn : findWrappers(kUserGuid, slots[N])) {
-            if (UserTrace<N>::orig) break;
-            UserTrace<N>::slot = slots[N];
-            UserTrace<N>::rva  = fn - gameBase();
-            ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(fn), reinterpret_cast<ll::memory::FuncPtr>(&UserTrace<N>::detour),
-                             &UserTrace<N>::orig, ll::memory::HookPriority::Normal);
-        }
-    };
-    (one(std::integral_constant<size_t, I>{}), ...);
-}
-static void traceUser() {
-    static constexpr uint16_t slots[] = {0x18, 0x20, 0x28, 0x48, 0x58, 0x60, 0x68, 0x98, 0xA0, 0xC0, 0x108, 0x110};
-    traceUserFns(std::make_index_sequence<std::size(slots)>{}, slots);
+static std::map<std::string, Cached> gXsts;
+static std::atomic<bool>             gActive{false};
+static void*                         gFake = nullptr;
+static std::atomic<void*>            gReal{nullptr};
+
+static int64_t nowSeconds() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
+
+static std::string jstr(std::string const& text, char const* key) { // the first "key":"value" string
+    auto at = text.find(std::string("\"") + key + "\"");
+    if (at == std::string::npos) return {};
+    at = text.find(':', at);
+    if (at == std::string::npos) return {};
+    at = text.find_first_not_of(" \t\r\n", at + 1);
+    if (at == std::string::npos || text[at] != '"') return {};
+    std::string out;
+    for (size_t i = at + 1; i < text.size() && text[i] != '"'; ++i) {
+        if (text[i] == '\\' && i + 1 < text.size()) ++i;
+        out += text[i];
+    }
+    return out;
 }
 
-// Research: the data XUserGetTokenAndSignatureResult(block, bufferSize, buffer, XUserGetTokenAndSignatureData**, size_t* used)
-// writes: logs its words and the first characters of what they point to (no token is logged).
-using ResultFn = long (*)(void*, size_t, void*, void**, size_t*);
-static ResultFn gResultOrig = nullptr;
-static long resultDetour(void* block, size_t size, void* buffer, void** data, size_t* used) {
-    long hr = gResultOrig(block, size, buffer, data, used);
-    static std::atomic<int> count{0};
-    if (++count <= 4 && hr >= 0 && data && *data) {
-        auto* q = reinterpret_cast<uint64_t const*>(*data);
-        auto  b = reinterpret_cast<uintptr_t>(buffer);
-        std::string text = fmt::format("size {} buffer {:X} data {:X} used {}:", size, b, reinterpret_cast<uintptr_t>(*data), used ? *used : 0);
-        for (int i = 0; i < 6; ++i) {
-            text += fmt::format(" [{}]={:X}", i, q[i]);
-            if (q[i] >= b && q[i] < b + size) {
-                auto* c = reinterpret_cast<char const*>(q[i]);
-                text += " \"";
-                for (int k = 0; k < 12 && c[k]; ++k) text += (c[k] >= 32 && c[k] < 127) ? c[k] : '.';
-                text += "\"";
+static std::string urlEncode(std::string const& in) {
+    std::string out;
+    for (unsigned char c : in) {
+        if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') out += char(c);
+        else out += fmt::format("%{:02X}", c);
+    }
+    return out;
+}
+
+// One HTTPS POST. Returns the status (0 when the request failed) and the body.
+static std::pair<int, std::string> post(std::wstring const& host, std::wstring const& path, std::string const& body, bool json) {
+    std::pair<int, std::string> result{0, {}};
+    HINTERNET                   session = WinHttpOpen(L"SplitScreenMod", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
+    if (!session) return result;
+    if (HINTERNET connection = WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0)) {
+        if (HINTERNET request = WinHttpOpenRequest(connection, L"POST", path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE)) {
+            std::wstring headers = json ? L"Content-Type: application/json\r\nAccept: application/json\r\nx-xbl-contract-version: 1"
+                                        : L"Content-Type: application/x-www-form-urlencoded";
+            if (WinHttpSendRequest(request, headers.c_str(), DWORD(-1), const_cast<char*>(body.data()), DWORD(body.size()), DWORD(body.size()), 0)
+                && WinHttpReceiveResponse(request, nullptr)) {
+                DWORD status = 0, size = sizeof status;
+                WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr);
+                result.first = int(status);
+                for (DWORD got = 0; WinHttpQueryDataAvailable(request, &got) && got;) {
+                    std::string chunk(got, '\0');
+                    DWORD       read = 0;
+                    if (!WinHttpReadData(request, chunk.data(), got, &read)) break;
+                    result.second.append(chunk, 0, read);
+                }
+            }
+            WinHttpCloseHandle(request);
+        }
+        WinHttpCloseHandle(connection);
+    }
+    WinHttpCloseHandle(session);
+    return result;
+}
+
+static std::filesystem::path accountFile() { return MyMod::getInstance().getSelf().getModDir() / "account.json"; }
+
+static void save() {
+    std::ofstream(accountFile()) << fmt::format("{{\n  \"refreshToken\": \"{}\",\n  \"xuid\": \"{}\",\n  \"gamertag\": \"{}\"\n}}\n", gRefresh, gXuid, gGamertag);
+}
+
+static void load() {
+    std::ifstream in(accountFile());
+    std::string   text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    gRefresh  = jstr(text, "refreshToken");
+    gGamertag = jstr(text, "gamertag");
+    auto xuid = jstr(text, "xuid");
+    gXuid     = xuid.empty() ? 0 : std::strtoull(xuid.c_str(), nullptr, 10);
+}
+
+// The Xbox Live user token (from the OAuth access token, which the refresh token renews).
+static bool userToken() { // gLock held
+    if (!gUserToken.empty() && nowSeconds() - gUserTokenAt < 6 * 3600) return true;
+    if (gRefresh.empty()) return false;
+    auto [status, body] = post(L"login.live.com", L"/oauth20_token.srf",
+                               fmt::format("client_id={}&grant_type=refresh_token&scope={}&refresh_token={}", kClient,
+                                           urlEncode("service::user.auth.xboxlive.com::MBI_SSL"), urlEncode(gRefresh)),
+                               false);
+    auto access = jstr(body, "access_token");
+    if (status != 200 || access.empty()) return note("account: renewing the sign-in failed (HTTP {})", status), false;
+    if (auto renewed = jstr(body, "refresh_token"); !renewed.empty() && renewed != gRefresh) gRefresh = renewed, save();
+    std::tie(status, body) = post(L"user.auth.xboxlive.com", L"/user/authenticate",
+                                  fmt::format("{{\"Properties\":{{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\",\"RpsTicket\":\"t={}\"}},"
+                                              "\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}}",
+                                              access),
+                                  true);
+    gUserToken = status == 200 ? jstr(body, "Token") : std::string{};
+    if (gUserToken.empty()) return note("account: the Xbox Live user token failed (HTTP {})", status), false;
+    gUserTokenAt = nowSeconds();
+    return true;
+}
+
+// The "XBL3.0 x=<hash>;<token>" header for a relying party; empty when it could not be made.
+static std::string xsts(std::string const& relyingParty, bool identity = false) {
+    std::lock_guard lock(gLock);
+    auto            found = gXsts.find(relyingParty);
+    if (found != gXsts.end() && nowSeconds() - found->second.at < 4 * 3600) return found->second.header;
+    if (!userToken()) return {};
+    auto [status, body] = post(L"xsts.auth.xboxlive.com", L"/xsts/authorize",
+                               fmt::format("{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},\"RelyingParty\":\"{}\",\"TokenType\":\"JWT\"}}",
+                                           gUserToken, relyingParty),
+                               true);
+    auto token = jstr(body, "Token"), hash = jstr(body, "uhs");
+    if (status != 200 || token.empty() || hash.empty()) return note("account: the Xbox token for {} failed (HTTP {})", relyingParty, status), std::string{};
+    if (identity) {
+        auto id = jstr(body, "xid"), tag = jstr(body, "gtg");
+        if (!id.empty()) gXuid = std::strtoull(id.c_str(), nullptr, 10);
+        if (!tag.empty()) gGamertag = tag;
+    }
+    auto header                = "XBL3.0 x=" + hash + ";" + token;
+    gXsts[relyingParty]        = {header, nowSeconds()};
+    return header;
+}
+
+// The relying party the game's token request for `url` needs.
+static std::string relyingParty(std::string_view url) {
+    auto scheme = url.find("://");
+    if (scheme == std::string_view::npos) return "http://xboxlive.com";
+    auto host = url.substr(scheme + 3);
+    host      = host.substr(0, host.find_first_of("/:?"));
+    auto ends = [&](std::string_view tail) { return host.size() >= tail.size() && host.substr(host.size() - tail.size()) == tail; };
+    if (host == "xboxlive.com" || ends(".xboxlive.com")) return "http://xboxlive.com";
+    if (ends("playfabapi.com")) return "rp://playfabapi.com/";
+    return std::string(url.substr(0, scheme)) + "://" + std::string(host) + "/";
+}
+
+// Signs the account in: a code to enter at microsoft.com/link (copied to the clipboard, the page opens in the browser).
+static void login() {
+    static std::atomic<bool> running{false};
+    if (running.exchange(true)) return;
+    std::thread([] {
+        auto [status, body] = post(L"login.live.com", L"/oauth20_connect.srf",
+                                   fmt::format("client_id={}&scope={}&response_type=device_code", kClient, urlEncode("service::user.auth.xboxlive.com::MBI_SSL")), false);
+        auto code = jstr(body, "user_code"), device = jstr(body, "device_code"), page = jstr(body, "verification_uri");
+        if (code.empty() || device.empty()) return note("account: could not start the sign-in (HTTP {})", status), running = false, void();
+        note("account: sign-in code {} at {}", code, page);
+        if (OpenClipboard(nullptr)) {
+            EmptyClipboard();
+            if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, code.size() + 1)) {
+                std::memcpy(GlobalLock(mem), code.c_str(), code.size() + 1);
+                GlobalUnlock(mem);
+                SetClipboardData(CF_TEXT, mem);
+            }
+            CloseClipboard();
+        }
+        ShellExecuteA(nullptr, "open", page.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        std::thread([code, page] {
+            MessageBoxA(nullptr, fmt::format("Enter the code {} at {} to sign in (the code is in the clipboard).\n\nClose this window when you are done.", code, page).c_str(),
+                        "Split screen mod: sign in", MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+        }).detach();
+        for (int i = 0; i < 180; ++i) {
+            Sleep(5000);
+            auto [st, answer] = post(L"login.live.com", L"/oauth20_token.srf",
+                                     fmt::format("client_id={}&grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code={}", kClient, urlEncode(device)), false);
+            if (auto refresh = jstr(answer, "refresh_token"); st == 200 && !refresh.empty()) {
+                {
+                    std::lock_guard lock(gLock);
+                    gRefresh = refresh;
+                    gUserToken.clear();
+                    gXsts.clear();
+                }
+                if (xsts("http://xboxlive.com", true).empty()) break;
+                {
+                    std::lock_guard lock(gLock);
+                    save();
+                }
+                note("account: signed in as {} (xuid {}): restart the game to use it", gGamertag, gXuid);
+                MessageBoxA(nullptr, fmt::format("Signed in as {}.\n\nRestart the game to use this account.", gGamertag).c_str(), "Split screen mod: sign in",
+                            MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+                break;
+            }
+            if (auto error = jstr(answer, "error"); !error.empty() && error != "authorization_pending") {
+                note("account: the sign-in failed: {}", error);
+                break;
             }
         }
-        note("account: token result: {}", text);
+        running = false;
+    }).detach();
+}
+
+// ---- the hooks ----
+using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+static bool isFake(uint64_t user) { return gActive && user && user == reinterpret_cast<uint64_t>(gFake); }
+static uint64_t real(uint64_t user) { return isFake(user) ? reinterpret_cast<uint64_t>(gReal.load()) : user; }
+
+// Functions that only need the real user to answer: the stand-in is swapped for it.
+template <size_t N> struct Swap {
+    static inline ll::memory::FuncPtr orig = nullptr;
+    static uint64_t detour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return reinterpret_cast<Fn4>(orig)(real(a), b, c, d); }
+};
+static ll::memory::FuncPtr gDup = nullptr, gClose = nullptr, gCompare = nullptr, gGetId = nullptr, gAddResult = nullptr;
+static uint64_t dupDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    if (!isFake(a)) return reinterpret_cast<Fn4>(gDup)(a, b, c, d);
+    if (b) *reinterpret_cast<void**>(b) = gFake;
+    return 0;
+}
+static uint64_t closeDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return isFake(a) ? 0 : reinterpret_cast<Fn4>(gClose)(a, b, c, d); }
+static uint64_t compareDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return reinterpret_cast<Fn4>(gCompare)(real(a), real(b), c, d); }
+static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    if (!isFake(a) || !b) return reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
+    *reinterpret_cast<uint64_t*>(b) = gXuid;
+    return 0;
+}
+// XUserAddResult(block, XUserHandle*): the game gets the stand-in instead of the real user.
+static uint64_t addResultDetour(uint64_t block, uint64_t out, uint64_t c, uint64_t d) {
+    auto hr = reinterpret_cast<Fn4>(gAddResult)(block, out, c, d);
+    if (gActive && int32_t(hr) >= 0 && out && *reinterpret_cast<void**>(out)) {
+        gReal                              = *reinterpret_cast<void**>(out);
+        if (!gFake) gFake = std::calloc(1, 64);
+        *reinterpret_cast<void**>(out) = gFake;
+        note("account: the game gets the user {} ({})", gGamertag, gXuid);
     }
     return hr;
 }
 
-// Research: XUserGetTokenAndSignatureAsync(user, options, method, url, headerCount, headers, bodySize, body, block) is
-// how the game gets the Xbox tokens for a web address. Its calls are logged to see which addresses it needs tokens for.
+// XUserGetTokenAndSignatureAsync / ...ResultSize / ...Result: the async operation runs for the real user (it gives the
+// game's callback its completion), and the answer the game reads is replaced by the token of the own account.
 using TokenFn = long (*)(void*, int, char const*, char const*, size_t, void const*, size_t, void const*, void*);
-static TokenFn gTokenOrig = nullptr;
+static TokenFn                               gTokenOrig = nullptr;
+static ll::memory::FuncPtr                   gSizeOrig = nullptr, gResultOrig = nullptr;
+static std::mutex                            gPendingLock;
+static std::map<void*, std::string>          gPending; // block -> the url
+static std::map<void*, std::string>          gReady;   // block -> the header
 static long tokenDetour(void* user, int options, char const* method, char const* url, size_t headers, void const* headerList, size_t bodySize,
                         void const* body, void* block) {
-    static std::atomic<int> count{0};
-    if (++count <= 60)
-        note("account: token request: user {} options {} {} {} (headers {}, body {} bytes)", user, options, method ? method : "?",
-             url ? url : "?", headers, bodySize);
+    if (isFake(reinterpret_cast<uint64_t>(user)) && url && block) {
+        std::lock_guard lock(gPendingLock);
+        gPending[block] = url;
+        user            = gReal;
+    }
     return gTokenOrig(user, options, method, url, headers, headerList, bodySize, body, block);
 }
+static uint64_t sizeDetour(uint64_t block, uint64_t size, uint64_t c, uint64_t d) {
+    std::string url;
+    {
+        std::lock_guard lock(gPendingLock);
+        if (auto it = gPending.find(reinterpret_cast<void*>(block)); it != gPending.end()) url = it->second;
+    }
+    if (!url.empty() && size) {
+        auto header = xsts(relyingParty(url));
+        if (!header.empty()) {
+            std::lock_guard lock(gPendingLock);
+            gPending.erase(reinterpret_cast<void*>(block));
+            gReady[reinterpret_cast<void*>(block)] = header;
+            *reinterpret_cast<size_t*>(size)       = 32 + header.size() + 1;
+            return 0;
+        }
+        note("account: no own token for {}: the real one is used", url);
+        std::lock_guard lock(gPendingLock);
+        gPending.erase(reinterpret_cast<void*>(block));
+    }
+    return reinterpret_cast<Fn4>(gSizeOrig)(block, size, c, d);
+}
+// XUserGetTokenAndSignatureData: {size_t tokenCount; size_t signatureCount; char* token; char* signature;} then the text.
+static uint64_t resultDetour(uint64_t block, uint64_t size, uint64_t buffer, uint64_t data, uint64_t used) {
+    std::string header;
+    {
+        std::lock_guard lock(gPendingLock);
+        if (auto it = gReady.find(reinterpret_cast<void*>(block)); it != gReady.end()) {
+            header = it->second;
+            gReady.erase(it);
+        }
+    }
+    if (header.empty() || !buffer || !data || size < 32 + header.size() + 1)
+        return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(gResultOrig)(block, size, buffer, data, used);
+    auto* words = reinterpret_cast<uint64_t*>(buffer);
+    auto* text  = reinterpret_cast<char*>(buffer) + 32;
+    std::memcpy(text, header.c_str(), header.size() + 1);
+    words[0]                        = header.size() + 1;
+    words[1]                        = 0;
+    words[2]                        = reinterpret_cast<uint64_t>(text);
+    words[3]                        = 0;
+    *reinterpret_cast<void**>(data) = reinterpret_cast<void*>(buffer);
+    if (used) *reinterpret_cast<size_t*>(used) = 32 + header.size() + 1;
+    return 0;
+}
+
+template <class F> static bool hookFn(uintptr_t at, F detour, ll::memory::FuncPtr* orig) {
+    return at && ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(at), reinterpret_cast<ll::memory::FuncPtr>(detour), orig, ll::memory::HookPriority::Normal) == 0;
+}
+
+static void install() {
+    load();
+    gActive = !gRefresh.empty() && gXuid != 0 && configFlag("ownAccount");
+    if (!configFlag("ownAccount")) return;
+    if (!gActive) {
+        note("account: ownAccount is on but no account is signed in: starting the sign-in");
+        login();
+        return;
+    }
+    bool ok = hookFn(findWrapper(kUserGuid, 0x40), &addResultDetour, &gAddResult) && hookFn(findWrapper(kUserGuid, 0x20), &closeDetour, &gClose)
+              && hookFn(findWrapper(kUserGuid, 0x28), &compareDetour, &gCompare) && hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId)
+              && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
+              && hookFn(findWrapper(kUserGuid, 0xC0), &sizeDetour, &gSizeOrig) && hookFn(findWrapper(kUserGuid, 0xC8), &resultDetour, &gResultOrig);
+    auto dups = findWrappers(kUserGuid, 0x18); // the first is XUserDuplicateHandle
+    ok        = ok && !dups.empty() && hookFn(dups[0], &dupDetour, &gDup);
+    // the rest answer for the real user
+    static constexpr uint16_t swapSlots[] = {0x48, 0x60, 0x68, 0x98, 0xA0};
+    [&]<size_t... I>(std::index_sequence<I...>) {
+        ((ok = ok && hookFn(findWrapper(kUserGuid, swapSlots[I]), &Swap<I>::detour, &Swap<I>::orig)), ...);
+    }(std::make_index_sequence<std::size(swapSlots)>{});
+    if (dups.size() > 1) hookFn(dups[1], &Swap<5>::detour, &Swap<5>::orig);
+    note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this user" : "ERROR: some of the game's user functions were not found");
+    if (!ok) gActive = false;
+}
+} // namespace own
 
 static void install() {
     auto file = MyMod::getInstance().getSelf().getModDir() / "config.json";
@@ -1091,13 +1340,7 @@ static void install() {
         std::ofstream(file) << "{\n  \"askAccount\": false\n}\n";
     }
     showSignOutRow();
-    traceUser();
-    if (auto result = findWrapper(kUserGuid, 0xC8))
-        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(result), reinterpret_cast<ll::memory::FuncPtr>(&resultDetour),
-                         reinterpret_cast<ll::memory::FuncPtr*>(&gResultOrig), ll::memory::HookPriority::Normal);
-    if (auto token = findWrapper(kUserGuid, 0xB8))
-        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(token), reinterpret_cast<ll::memory::FuncPtr>(&tokenDetour),
-                         reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig), ll::memory::HookPriority::Normal);
+    own::install();
     gAsk    = configFlag("askAccount");
     auto fn = findAddAsync();
     if (!fn) return note("account: the game's XUserAddAsync was not found: no account picker");
