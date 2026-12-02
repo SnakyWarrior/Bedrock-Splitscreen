@@ -2412,7 +2412,14 @@ static void signInController(SubClientId owner, int controller) {
             slot->xuid         = xuid;
             slot->gamertag     = gamertag;
             slot->userToken    = userToken;
-            auto handle        = reinterpret_cast<void*>(account::own::gNextSlotHandle.fetch_add(2));
+            // A real duplicate of the game's own user handle: a genuine handle the Game Runtime and the Xbox services
+            // accept (an invented one made the game drop the new player), with a pointer value of its own that the hooks
+            // map to this account.
+            void* handle = nullptr;
+            if (auto real = account::own::gRealHandle.load(); real && account::own::gDupOrig)
+                reinterpret_cast<account::own::Fn4>(account::own::gDupOrig)(reinterpret_cast<uint64_t>(real), reinterpret_cast<uint64_t>(&handle), 0, 0);
+            note("account: the slot account gets the duplicate handle {} (the game's own is {})", handle, account::own::gRealHandle.load());
+            if (!handle || handle == account::own::gRealHandle.load()) handle = reinterpret_cast<void*>(account::own::gNextSlotHandle.fetch_add(2));
             {
                 std::lock_guard lock(account::own::gSlotLock);
                 account::own::gSlots[handle] = slot;
