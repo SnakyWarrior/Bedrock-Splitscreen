@@ -1246,7 +1246,7 @@ static uint64_t setStringDetour(uint64_t call, uint64_t data, uint64_t c, uint64
 static uint64_t            setUrlDetour(uint64_t call, uint64_t method, uint64_t url, uint64_t d) {
     auto real = gRealXuid.load();
     static std::atomic<int> seen{0};
-    if (url && ++seen <= 6) note("account: web address {}", std::string(reinterpret_cast<char const*>(url)).substr(0, 90));
+    if (url && ++seen <= 120) note("account: web address {}", std::string(reinterpret_cast<char const*>(url)).substr(0, 110));
     if (gActive && real && url) {
         std::string text(reinterpret_cast<char const*>(url));
         auto        from = fmt::format("xuid({})", real), to = fmt::format("xuid({})", gXuid);
