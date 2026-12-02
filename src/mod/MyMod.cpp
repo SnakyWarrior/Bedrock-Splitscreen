@@ -1477,7 +1477,7 @@ static void saveSlot(SavedSlot const& slot) {
 }
 // A saved account signed in again from its refresh token (no window). `done` as signInForSlot's.
 static void signInSaved(SavedSlot saved, std::function<void(uint64_t xuid, std::string gamertag, std::string userToken)> done) {
-    std::thread([saved, done = std::move(done)] {
+    std::thread([saved, done = std::move(done)]() mutable {
         auto [status, body] = post(L"login.live.com", L"/oauth20_token.srf",
                                    fmt::format("client_id={}&grant_type=refresh_token&scope={}&refresh_token={}", kClient,
                                                urlEncode("service::user.auth.xboxlive.com::MBI_SSL"), urlEncode(saved.refresh)),
