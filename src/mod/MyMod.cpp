@@ -1740,7 +1740,25 @@ static std::string withOwnId(char const* data, size_t size) {
     for (auto at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) text.replace(at, from.size(), to);
     return text;
 }
+// Research: libHttpClient calls to Minecraft's authorization service (the multiplayer token): body and answer shapes.
+static std::mutex          gAuthCallLock;
+static std::set<uint64_t>  gAuthCalls;
+static bool isAuthCall(uint64_t call) {
+    std::lock_guard lock(gAuthCallLock);
+    return gAuthCalls.contains(call);
+}
+static ll::memory::FuncPtr gGetResponse = nullptr;
+// HCHttpCallResponseGetResponseString(call, char const** text)
+static uint64_t getResponseDetour(uint64_t call, uint64_t out, uint64_t c, uint64_t d) {
+    auto hr = reinterpret_cast<Fn4>(gGetResponse)(call, out, c, d);
+    if (out && *reinterpret_cast<char const**>(out) && isAuthCall(call)) {
+        auto text = *reinterpret_cast<char const**>(out);
+        note("login: auth answer {}", shapeOf(text, std::strlen(text)));
+    }
+    return hr;
+}
 static uint64_t setBytesDetour(uint64_t call, uint64_t data, uint64_t size, uint64_t d) {
+    if (data && size && isAuthCall(call)) note("login: auth request {}", shapeOf(reinterpret_cast<char const*>(data), size_t(uint32_t(size))));
     if (gActive && data && size < (1 << 20)) {
         auto text = withOwnId(reinterpret_cast<char const*>(data), size_t(uint32_t(size)));
         return reinterpret_cast<Fn4>(gSetBytes)(call, reinterpret_cast<uint64_t>(text.data()), text.size(), d);
@@ -1748,6 +1766,7 @@ static uint64_t setBytesDetour(uint64_t call, uint64_t data, uint64_t size, uint
     return reinterpret_cast<Fn4>(gSetBytes)(call, data, size, d);
 }
 static uint64_t setStringDetour(uint64_t call, uint64_t data, uint64_t c, uint64_t d) {
+    if (data && isAuthCall(call)) note("login: auth request {}", shapeOf(reinterpret_cast<char const*>(data), std::strlen(reinterpret_cast<char const*>(data))));
     if (gActive && data) {
         auto text = withOwnId(reinterpret_cast<char const*>(data), std::strlen(reinterpret_cast<char const*>(data)));
         return reinterpret_cast<Fn4>(gSetString)(call, reinterpret_cast<uint64_t>(text.c_str()), c, d);
@@ -1758,6 +1777,11 @@ static uint64_t            setUrlDetour(uint64_t call, uint64_t method, uint64_t
     auto real = gRealXuid.load();
     static std::atomic<int> seen{0};
     if (url && ++seen <= 120) note("account: web address {}", std::string(reinterpret_cast<char const*>(url)).substr(0, 110));
+    if (url && std::string_view(reinterpret_cast<char const*>(url)).find("authorization.franchise") != std::string_view::npos) {
+        note("login: auth call {} {}", reinterpret_cast<char const*>(method ? method : reinterpret_cast<uint64_t>("?")), reinterpret_cast<char const*>(url));
+        std::lock_guard lock(gAuthCallLock);
+        gAuthCalls.insert(call);
+    }
     if (gActive && real && url) {
         std::string text(reinterpret_cast<char const*>(url));
         auto        from = fmt::format("xuid({})", real), to = fmt::format("xuid({})", gXuid);
@@ -1947,6 +1971,7 @@ static void install() {
     if (auto lib = GetModuleHandleA("libHttpClient.dll")) {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetRequestBodyBytes")), &setBytesDetour, &gSetBytes);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetRequestBodyString")), &setStringDetour, &gSetString);
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallResponseGetResponseString")), &getResponseDetour, &gGetResponse);
     }
     note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this id and its tokens" : "ERROR: some of the game's user functions were not found");
     if (!ok) gActive = false;
