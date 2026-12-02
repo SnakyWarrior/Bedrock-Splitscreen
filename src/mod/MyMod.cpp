@@ -936,7 +936,8 @@ static uintptr_t findWrapper(uint8_t const (&guid)[16], uint8_t slot) {
         if (size > 0x100) continue;
         auto* body   = reinterpret_cast<uint8_t const*>(begin);
         bool  slot38 = false; // mov rax, [rax+0x38]
-        for (size_t k = 0; k + 4 <= size; ++k) slot38 |= body[k] == 0x48 && body[k + 1] == 0x8B && body[k + 2] == 0x40 && body[k + 3] == slot;
+        for (size_t k = 0; k + 4 <= size; ++k) slot38 |= body[k] == 0x48 && body[k + 1] == 0x8B && ((body[k + 2] == 0x40 && body[k + 3] == slot) ||
+                                                                (slot >= 0x80 && k + 7 <= size && body[k + 2] == 0x80 && body[k + 3] == slot && body[k + 4] == 0));
         if (!slot38) continue;
         found = begin;
         ++candidates;
@@ -997,6 +998,19 @@ static void showSignOutRow() {
     note("account: Settings > Account shows the sign-out row (patched rva {:X})", reinterpret_cast<uintptr_t>(found) - gameBase());
 }
 
+// Research: XUserGetTokenAndSignatureAsync(user, options, method, url, headerCount, headers, bodySize, body, block) is
+// how the game gets the Xbox tokens for a web address. Its calls are logged to see which addresses it needs tokens for.
+using TokenFn = long (*)(void*, int, char const*, char const*, size_t, void const*, size_t, void const*, void*);
+static TokenFn gTokenOrig = nullptr;
+static long tokenDetour(void* user, int options, char const* method, char const* url, size_t headers, void const* headerList, size_t bodySize,
+                        void const* body, void* block) {
+    static std::atomic<int> count{0};
+    if (++count <= 60)
+        note("account: token request: user {} options {} {} {} (headers {}, body {} bytes)", user, options, method ? method : "?",
+             url ? url : "?", headers, bodySize);
+    return gTokenOrig(user, options, method, url, headers, headerList, bodySize, body, block);
+}
+
 static void install() {
     auto file = MyMod::getInstance().getSelf().getModDir() / "config.json";
     if (!std::filesystem::exists(file)) {
@@ -1005,6 +1019,9 @@ static void install() {
         std::ofstream(file) << "{\n  \"askAccount\": false\n}\n";
     }
     showSignOutRow();
+    if (auto token = findWrapper(kUserGuid, 0xB8))
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(token), reinterpret_cast<ll::memory::FuncPtr>(&tokenDetour),
+                         reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig), ll::memory::HookPriority::Normal);
     gAsk    = configFlag("askAccount");
     auto fn = findAddAsync();
     if (!fn) return note("account: the game's XUserAddAsync was not found: no account picker");
