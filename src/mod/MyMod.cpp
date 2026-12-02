@@ -923,12 +923,17 @@ namespace own {
 static void login(std::function<void(bool)> done);
 extern std::mutex                gCancelLock;
 extern std::set<uint64_t>        gCancel;
+extern std::atomic<bool>         gActive;
 } // namespace own
 static constexpr uint64_t kCancelled = 0x89245550; // E_GAMEUSER_NO_DEFAULT_USER: no one is signed in on this PC (the game then offers Sign in)
 static long addAsyncDetour(int options, void* block) {
     int  call   = ++gAddCalls;
     if (gNeedLogin) {
         auto start = reinterpret_cast<long (*)(int, void*)>(gAddAsync);
+        if (own::gActive) { // the own account is already signed in (e.g. Settings > Account's Sign out/Sign in): never the real picker
+            note("account: XUserAddAsync(options {}) call {}: already signed in with the own account", options, call);
+            return start(1, block);
+        }
         if (call <= 3) {
             note("account: XUserAddAsync(options {}) call {}: signed out until the own account signs in", options, call);
             {
@@ -1058,7 +1063,7 @@ struct Cached {
     int64_t     at = 0;
 };
 static std::map<std::string, Cached> gXsts;
-static std::atomic<bool>             gActive{false};
+std::atomic<bool>                    gActive{false}; // forward-declared above addAsyncDetour, outside this namespace's second opening
 std::mutex                           gCancelLock;
 std::set<uint64_t>                   gCancel;
 
@@ -1215,9 +1220,8 @@ static bool finishLogin(std::string const& refresh) {
         std::lock_guard lock(gLock);
         save();
     }
-    gActive    = true;
-    gLoginOk   = true;
-    gNeedLogin = false;
+    gActive  = true; // gNeedLogin stays true: it now means "ownAccount mode", so a later Sign out/Sign in never hits the real picker
+    gLoginOk = true;
     note("account: signed in as {} (xuid {})", gGamertag, gXuid);
     findOwnLocalId();
     announceChange();
@@ -1667,7 +1671,7 @@ static void install() {
     load();
     gActive = !gRefresh.empty() && gXuid != 0 && configFlag("ownAccount");
     if (!configFlag("ownAccount")) return;
-    gNeedLogin = !gActive;
+    gNeedLogin = true; // ownAccount mode: addAsyncDetour never falls through to the real Windows account picker
     if (!gActive) note("account: ownAccount is on but no account is signed in: the game starts signed out");
     findOwnLocalId();
     hookFn(findWrapper(kUserGuid, 0x108), &registerDetour, &gRegisterOrig);
