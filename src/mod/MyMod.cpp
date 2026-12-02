@@ -2362,6 +2362,20 @@ static uint64_t umSignInDetour(void* self, uint64_t a, uint64_t controller, uint
     note("users: +0x50(controller {}) starts a sign-in", int(controller));
     return reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUmSignInOrig)(self, a, controller, d);
 }
+// The object IMinecraftGame hands out at vtable +0x198 lets only one controller start a new player: +0x28(controller)
+// is true for the id stored at +0x1EC (or any, when -1), and +0x30(controller) stores it - the game does so when Start
+// is pressed. A controller that signed in moved to another slot, so that slot is made the one allowed to join.
+static void allowJoinFor(IMinecraftGame& game, int controller) {
+    struct Out {
+        void* a = nullptr;
+        void* b = nullptr;
+        void* obj = nullptr;
+        void* d = nullptr;
+    } out;
+    reinterpret_cast<void (*)(void*, Out*)>((*reinterpret_cast<void***>(&game))[0x198 / 8])(&game, &out);
+    if (!out.obj) return note("account: the platform object was not found: controller {} may not be able to join", controller);
+    reinterpret_cast<void (*)(void*, int)>((*reinterpret_cast<void***>(out.obj))[0x30 / 8])(out.obj, controller);
+}
 static void traceUserManager(IMinecraftGame& game) {
     static bool done = false;
     if (done) return;
@@ -2456,7 +2470,9 @@ static void signInController(SubClientId owner, int controller) {
                 [owner, controller, device] {
                     int slot = slotOfDevice(device); // where the game put the controller now
                     note("account: the signed-in controller is in slot {} (was {})", slot, controller);
-                    rejoinAs(owner, slot >= 0 ? slot : controller, int(owner));
+                    if (slot < 0) slot = controller;
+                    if (auto c = ll::service::getClientInstance()) allowJoinFor(c->getMinecraftGame(), slot);
+                    rejoinAs(owner, slot, int(owner));
                 },
                 std::chrono::milliseconds(800)
             );
