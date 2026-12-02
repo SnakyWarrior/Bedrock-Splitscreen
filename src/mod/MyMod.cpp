@@ -915,8 +915,34 @@ static bool configFlag(char const* name) {
 // later call (the game signing in again after "Sign out" in the settings) shows it always.
 static bool             gAsk = false;
 static std::atomic<int> gAddCalls{0};
+// "ownAccount" without a signed-in account: the game starts signed out (its start-up sign-ins fail at once, as if the
+// account window was cancelled), and its Sign in button (a later XUserAddAsync) opens the sign-in window of the mod;
+// the game's request then completes with the real user, whose id and tokens are the own account's.
+static std::atomic<bool> gNeedLogin{false};
+namespace own {
+static void login(std::function<void(bool)> done);
+extern std::mutex                gCancelLock;
+extern std::set<uint64_t>        gCancel;
+} // namespace own
+static constexpr uint64_t kCancelled = 0x800704C7; // HRESULT_FROM_WIN32(ERROR_CANCELLED)
 static long addAsyncDetour(int options, void* block) {
     int  call   = ++gAddCalls;
+    if (gNeedLogin) {
+        auto start = reinterpret_cast<long (*)(int, void*)>(gAddAsync);
+        if (call <= 3) {
+            note("account: XUserAddAsync(options {}) call {}: signed out until the own account signs in", options, call);
+            return long(kCancelled);
+        }
+        note("account: XUserAddAsync(options {}) call {}: the Sign in button: opening the sign-in window", options, call);
+        own::login([block, start](bool ok) {
+            if (!ok) {
+                std::lock_guard lock(own::gCancelLock);
+                own::gCancel.insert(reinterpret_cast<uint64_t>(block));
+            }
+            start(1, block); // completes the game's request: with the user, or (cancelled) with the error from addResult
+        });
+        return 0;
+    }
     bool picker = options == 1 && (gAsk || call > 3);
     note("account: XUserAddAsync(options {}) call {}{}", options, call, picker ? ": asking for the account picker instead" : "");
     return reinterpret_cast<long (*)(int, void*)>(gAddAsync)(picker ? 0 : options, block);
@@ -1029,6 +1055,8 @@ struct Cached {
 };
 static std::map<std::string, Cached> gXsts;
 static std::atomic<bool>             gActive{false};
+std::mutex                           gCancelLock;
+std::set<uint64_t>                   gCancel;
 
 static int64_t nowSeconds() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
@@ -1158,6 +1186,7 @@ static std::string relyingParty(std::string_view url) {
 
 static void findOwnLocalId();
 static void announceChange();
+static std::atomic<bool> gLoginOk;
 // The sign-in worked: keeps the account and shows which one it is.
 static bool finishLogin(std::string const& refresh) {
     {
@@ -1171,7 +1200,9 @@ static bool finishLogin(std::string const& refresh) {
         std::lock_guard lock(gLock);
         save();
     }
-    gActive = true;
+    gActive    = true;
+    gLoginOk   = true;
+    gNeedLogin = false;
     note("account: signed in as {} (xuid {})", gGamertag, gXuid);
     findOwnLocalId();
     announceChange();
@@ -1345,12 +1376,15 @@ static void deviceLogin() {
 }
 
 // Signs the account in: a Microsoft sign-in window of the game (or, without WebView2, a code at microsoft.com/link).
-static void login() {
+static std::atomic<bool> gLoginOk{false};
+static void login(std::function<void(bool)> done) {
     static std::atomic<bool> running{false};
     if (running.exchange(true)) return;
-    std::thread([] {
+    std::thread([done = std::move(done)] {
+        gLoginOk = false;
         if (!webLogin()) deviceLogin();
         running = false;
+        if (done) done(gLoginOk);
     }).detach();
 }
 
@@ -1414,6 +1448,17 @@ static uint64_t localIdDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t 
 static ll::memory::FuncPtr                           gRegisterOrig = nullptr;
 static std::mutex                                    gRegLock;
 static std::vector<std::pair<uint64_t, uint64_t>>    gRegistrations; // context, callback
+static ll::memory::FuncPtr gAddResultOrig = nullptr;
+// XUserAddResult(block, XUserHandle*): a sign-in the player cancelled in the mod's window answers "cancelled".
+static uint64_t addResultDetour(uint64_t block, uint64_t out, uint64_t c, uint64_t d) {
+    bool cancelled = false;
+    {
+        std::lock_guard lock(gCancelLock);
+        cancelled = gCancel.erase(block) > 0;
+    }
+    auto hr = reinterpret_cast<Fn4>(gAddResultOrig)(block, out, c, d);
+    return cancelled ? kCancelled : hr;
+}
 static uint64_t registerDetour(uint64_t queue, uint64_t context, uint64_t callback, uint64_t token) {
     if (callback) {
         std::lock_guard lock(gRegLock);
@@ -1607,9 +1652,11 @@ static void install() {
     load();
     gActive = !gRefresh.empty() && gXuid != 0 && configFlag("ownAccount");
     if (!configFlag("ownAccount")) return;
-    if (!gActive) note("account: ownAccount is on but no account is signed in: starting the sign-in");
+    gNeedLogin = !gActive;
+    if (!gActive) note("account: ownAccount is on but no account is signed in: the game starts signed out");
     findOwnLocalId();
     hookFn(findWrapper(kUserGuid, 0x108), &registerDetour, &gRegisterOrig);
+    hookFn(findWrapper(kUserGuid, 0x40), &addResultDetour, &gAddResultOrig);
     if (auto tags = findWrappers(kUserGuid, 0x18); tags.size() > 1) hookFn(tags[1], &gamertagDetour, &gGetTag);
     bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0x48), &localIdDetour, &gGetLocalId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
@@ -1629,7 +1676,7 @@ static void install() {
     }
     note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this id and its tokens" : "ERROR: some of the game's user functions were not found");
     if (!ok) gActive = false;
-    else if (gRefresh.empty() || !gXuid) login();
+    if (!ok) gNeedLogin = false;
 }
 } // namespace own
 
