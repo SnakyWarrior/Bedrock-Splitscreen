@@ -913,7 +913,7 @@ static long addAsyncDetour(int options, void* block) {
 }
 
 // The wrapper that asks the interface `guid` for its virtual function at `slot`, or 0 (none, or several).
-static std::vector<uintptr_t> findWrappers(uint8_t const (&guid)[16], uint8_t slot) {
+static std::vector<uintptr_t> findWrappers(uint8_t const (&guid)[16], uint16_t slot) {
     auto [rdata, rdataEnd] = imageSection(".rdata");
     auto [text, textEnd]   = imageSection(".text");
     if (!rdata || !text) return {};
@@ -937,13 +937,13 @@ static std::vector<uintptr_t> findWrappers(uint8_t const (&guid)[16], uint8_t sl
         auto* body   = reinterpret_cast<uint8_t const*>(begin);
         bool  slot38 = false; // mov rax, [rax+0x38]
         for (size_t k = 0; k + 4 <= size; ++k) slot38 |= body[k] == 0x48 && body[k + 1] == 0x8B && ((body[k + 2] == 0x40 && body[k + 3] == slot) ||
-                                                                (slot >= 0x80 && k + 7 <= size && body[k + 2] == 0x80 && body[k + 3] == slot && body[k + 4] == 0));
+                                                                (slot >= 0x80 && k + 7 <= size && body[k + 2] == 0x80 && body[k + 3] == (slot & 0xFF) && body[k + 4] == (slot >> 8)));
         if (!slot38) continue;
         all.push_back(begin);
     }
     return all;
 }
-static uintptr_t findWrapper(uint8_t const (&guid)[16], uint8_t slot) {
+static uintptr_t findWrapper(uint8_t const (&guid)[16], uint16_t slot) {
     auto all = findWrappers(guid, slot);
     return all.size() == 1 ? all[0] : 0;
 }
@@ -1005,7 +1005,7 @@ static void showSignOutRow() {
 // points to afterwards, to learn what each function is and what a stand-in user has to answer.
 template <size_t N> struct UserTrace {
     static inline ll::memory::FuncPtr orig = nullptr;
-    static inline uint8_t             slot = 0;
+    static inline uint16_t            slot = 0;
     static inline uintptr_t           rva  = 0;
     static uint64_t detour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
         auto     fn  = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t)>(orig);
@@ -1027,7 +1027,7 @@ template <size_t N> struct UserTrace {
         return ret;
     }
 };
-template <size_t... I> static void traceUserFns(std::index_sequence<I...>, uint8_t const* slots) {
+template <size_t... I> static void traceUserFns(std::index_sequence<I...>, uint16_t const* slots) {
     auto one = [&](auto idx) {
         constexpr size_t N = decltype(idx)::value;
         for (auto fn : findWrappers(kUserGuid, slots[N])) {
@@ -1041,7 +1041,7 @@ template <size_t... I> static void traceUserFns(std::index_sequence<I...>, uint8
     (one(std::integral_constant<size_t, I>{}), ...);
 }
 static void traceUser() {
-    static constexpr uint8_t slots[] = {0x18, 0x20, 0x28, 0x48, 0x58, 0x60, 0x68, 0x98, 0xA0, 0xC0, 0xC8, 0x108, 0x110};
+    static constexpr uint16_t slots[] = {0x18, 0x20, 0x28, 0x48, 0x58, 0x60, 0x68, 0x98, 0xA0, 0xC0, 0xC8, 0x108, 0x110};
     traceUserFns(std::make_index_sequence<std::size(slots)>{}, slots);
 }
 
