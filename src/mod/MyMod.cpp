@@ -1479,6 +1479,13 @@ static std::shared_ptr<SlotAccount> slotFor(uint64_t handle) {
     auto             it = gSlots.find(reinterpret_cast<void*>(handle));
     return it == gSlots.end() ? nullptr : it->second;
 }
+// Research: which XUser functions the game calls for a slot account (the first few of each).
+static void slotUsed(char const* what, std::shared_ptr<SlotAccount> const& slot) {
+    static std::mutex                 lock;
+    static std::map<std::string, int> counts;
+    std::lock_guard                   guard(lock);
+    if (++counts[what] <= 3) note("account: the game asks {} for the slot account {}", what, slot->gamertag);
+}
 // The token for a slot account at a relying party (its own XSTS, from its own XBL user token): never the primary
 // account's. Reuses the same HTTP helpers (post/jstr) as the primary account's xsts() below.
 static std::string slotXsts(std::shared_ptr<SlotAccount> const& slot, std::string const& relyingParty) {
@@ -1506,6 +1513,7 @@ static std::atomic<void*>    gRealHandle{nullptr}; // the real (non-slot) handle
                                                     // in calls that need a genuine handle to complete safely (tokens)
 static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     if (auto slot = slotFor(a)) {
+        slotUsed("its id", slot);
         if (b) *reinterpret_cast<uint64_t*>(b) = slot->xuid;
         return 0;
     }
@@ -1520,6 +1528,7 @@ static ll::memory::FuncPtr gGetTag = nullptr;
 // XUserGetGamertag(user, kind, bufferSize, buffer, size_t* used): the own gamertag for every kind
 static uint64_t gamertagDetour(uint64_t user, uint64_t kind, uint64_t size, uint64_t buffer, uint64_t used) {
     if (auto slot = slotFor(user)) {
+        slotUsed("its gamertag", slot);
         if (!buffer || size < 2 || size > 4096) return static_cast<uint64_t>(-1);
         auto length = std::min<size_t>(slot->gamertag.size(), size_t(size) - 1);
         std::memcpy(reinterpret_cast<char*>(buffer), slot->gamertag.data(), length);
@@ -1561,6 +1570,7 @@ static void findOwnLocalId() {
 static std::atomic<uint64_t> gRealLocalId{0};
 static uint64_t localIdDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
     if (auto slot = slotFor(user)) { // not meaningful for a slot account: answer with its xuid, never the real function
+        slotUsed("its local id", slot);
         if (out) *reinterpret_cast<uint64_t*>(out) = slot->xuid;
         return 0;
     }
@@ -1723,6 +1733,7 @@ static std::map<void*, std::string>                                   gReady;   
 static long tokenDetour(void* user, int options, char const* method, char const* url, size_t headers, void const* headerList, size_t bodySize,
                         void const* body, void* block) {
     if (auto slot = slotFor(reinterpret_cast<uint64_t>(user))) {
+        slotUsed("a token", slot);
         auto real = gRealHandle.load();
         if (!real) return static_cast<long>(0x80004005); // E_FAIL: no real handle yet to safely carry the async call
         if (url && block) {
@@ -1791,7 +1802,8 @@ static uint64_t resultDetour(uint64_t block, uint64_t size, uint64_t buffer, uin
 static ll::memory::FuncPtr gDupOrig = nullptr, gCloseOrig = nullptr, gCompareOrig = nullptr, gGuestOrig = nullptr, gStateOrig = nullptr;
 // XUserDuplicateHandle(user, XUserHandle* out)
 static uint64_t dupDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
-    if (slotFor(user)) {
+    if (auto slot = slotFor(user)) {
+        slotUsed("to duplicate", slot);
         if (out) *reinterpret_cast<uint64_t*>(out) = user;
         return 0;
     }
@@ -1812,7 +1824,8 @@ static uint64_t compareDetour(uint64_t a, uint64_t b, uint64_t out, uint64_t d) 
 }
 // XUserGetIsGuest(user, bool* out): a slot account is a real, signed-in Microsoft account, never a guest
 static uint64_t guestDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
-    if (slotFor(user)) {
+    if (auto slot = slotFor(user)) {
+        slotUsed("if it is a guest", slot);
         if (out) *reinterpret_cast<uint8_t*>(out) = 0;
         return 0;
     }
@@ -1820,7 +1833,8 @@ static uint64_t guestDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d)
 }
 // XUserGetState(user, int* out): 0 is XUserState::SignedIn
 static uint64_t stateDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
-    if (slotFor(user)) {
+    if (auto slot = slotFor(user)) {
+        slotUsed("its state", slot);
         if (out) *reinterpret_cast<int*>(out) = 0;
         return 0;
     }
@@ -2351,6 +2365,14 @@ static void signInController(SubClientId owner, int controller) {
             tUserForDevice = handle;
             gDeviceCallback(gLastConnect.token, gLastConnect.context, device, gLastConnect.time, 1, 0);
             tUserForDevice = nullptr;
+            note("account: slot account handle {} for controller {}", handle, controller);
+            if (auto c = ll::service::getClientInstance()) dumpPlayers(c->getMinecraftGame());
+            ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+                [] {
+                    if (auto c = ll::service::getClientInstance()) dumpPlayers(c->getMinecraftGame());
+                },
+                std::chrono::seconds(4)
+            );
             // The game reads a local player's identity only once, when it is created: the stand-in already has the old
             // identity baked in, so it leaves and rejoins (as on a real Xbox, signing in happens before the player
             // appears), now picking up the just-connected account.
