@@ -8,6 +8,7 @@ splitscreen.layout.top=Üst ve alt
 splitscreen.layout.side=Yan yana
 splitscreen.done=Bitti
 splitscreen.newPlayer=Yeni oyuncu
+splitscreen.loginXbox=Xbox ile giriş yap
 splitscreen.tag.you=Sen
 splitscreen.tag.player1=Oyuncu 1
 splitscreen.tag.playing=Oynuyor

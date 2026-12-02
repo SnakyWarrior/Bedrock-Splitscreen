@@ -2135,6 +2135,52 @@ static Player* serverPlayer(SubClientId sub) {
     return found;
 }
 
+// "Login with Xbox" in the player picker: a lighter sign-in just to learn a Microsoft account's Xbox gamertag, to name
+// that split-screen player's nametag. Nothing is kept (every press starts a fresh sign-in): this never touches, and is
+// not touched by, the game's own Xbox identity (the "ownAccount" feature above).
+static void signInForName(SubClientId owner) {
+    std::thread([owner] {
+        using namespace account::own;
+        bool        available = false;
+        auto        code      = webCode(available);
+        std::string gamertag;
+        if (!available) note("account: WebView2 is not installed: can't show a sign-in window to name this player");
+        else if (code.empty()) note("account: the sign-in window was closed without signing in");
+        else {
+            auto [status, body] = post(L"login.live.com", L"/oauth20_token.srf",
+                                       fmt::format("client_id={}&grant_type=authorization_code&code={}&redirect_uri={}&scope={}", kClient,
+                                                   urlEncode(code), urlEncode("https://login.live.com/oauth20_desktop.srf"),
+                                                   urlEncode("service::user.auth.xboxlive.com::MBI_SSL")),
+                                       false);
+            auto access = jstr(body, "access_token");
+            if (status != 200 || access.empty()) note("account: the sign-in code was refused (HTTP {})", status);
+            else {
+                std::tie(status, body) = post(L"user.auth.xboxlive.com", L"/user/authenticate",
+                                              fmt::format("{{\"Properties\":{{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\","
+                                                          "\"RpsTicket\":\"t={}\"}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}}",
+                                                          access),
+                                              true);
+                auto userToken = status == 200 ? jstr(body, "Token") : std::string{};
+                if (userToken.empty()) note("account: the Xbox Live user token failed (HTTP {})", status);
+                else {
+                    std::tie(status, body) = post(L"xsts.auth.xboxlive.com", L"/xsts/authorize",
+                                                  fmt::format("{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},"
+                                                              "\"RelyingParty\":\"http://xboxlive.com\",\"TokenType\":\"JWT\"}}",
+                                                              userToken),
+                                                  true);
+                    if (status == 200) gamertag = jstr(body, "gtg");
+                    if (gamertag.empty()) note("account: the Xbox gamertag lookup failed (HTTP {})", status);
+                }
+            }
+        }
+        if (gamertag.empty()) return;
+        note("account: naming player {} after the sign-in: {}", int(owner) + 1, gamertag);
+        ll::thread::ClientThreadExecutor::getDefault().execute([owner, gamertag] {
+            if (auto player = serverPlayer(owner)) player->setNameTag(gamertag);
+        });
+    }).detach();
+}
+
 // The mod's menus are the game's own forms, shown on one player's part of the screen. Player buttons carry the
 // game's name tag picture. `done` gets the chosen index, or -1 when closed, on the client thread.
 // Button texts the resource pack draws specially (see its server_form.json): a square button laid over the right end
@@ -2466,7 +2512,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
         for (auto& [id, input] : *handler->mPlayerInputs)
             if (!gamepadsOf(input).empty()) withPad.insert(id);
     }
-    enum class Kind { Keep, TakeOver, Offline, NewPlayer };
+    enum class Kind { Keep, TakeOver, Offline, NewPlayer, LoginXbox };
     struct Choice {
         Kind        kind;
         int         value; // controller id (TakeOver) or sub id (Offline)
@@ -2503,15 +2549,21 @@ static void offerPicker(SubClientId owner, bool fresh) {
         buttons.push_back(tr("splitscreen.newPlayer"));
         pictures.emplace_back();
     }
+    // "Login with Xbox": first in the list, names this controller's player after a Microsoft account's gamertag.
+    toChoice.insert(toChoice.begin(), int(choices.size()));
+    choices.push_back({Kind::LoginXbox, 0, owner});
+    buttons.insert(buttons.begin(), tr("splitscreen.loginXbox"));
+    pictures.insert(pictures.begin(), kNameTag);
     int const keep = int(std::find_if(choices.begin(), choices.end(), [](Choice const& c) { return c.kind == Kind::Keep; })
                          - choices.begin());
     if (choices.size() < 2) return;
     note("picker: menu for player {} ({} choices)", int(owner) + 1, choices.size());
     showMenu(owner, tr("splitscreen.picker.body"), buttons, pictures, [=](int pick) {
-        pick        = pick >= 0 && pick < int(toChoice.size()) ? toChoice[pick] : -1;
-        auto client = ll::service::getClientInstance();
+        pick            = pick >= 0 && pick < int(toChoice.size()) ? toChoice[pick] : -1;
+        bool loginXbox = pick >= 0 && pick < int(choices.size()) && choices[pick].kind == Kind::LoginXbox;
+        auto client     = ll::service::getClientInstance();
         if (fresh) {
-            if (pick == keep || pick < 0 || pick >= int(choices.size())) { // kept: the stand-in is the chosen player
+            if (pick == keep || loginXbox || pick < 0 || pick >= int(choices.size())) { // kept: the stand-in is the chosen player
                 if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
                 if (auto c = ll::service::getClientInstance())
                 quietFor(std::chrono::seconds(10)); // its skin line can still come
@@ -2574,6 +2626,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
             if (device) newPlayerFor(game, controller, device);
             break;
         }
+        case Kind::LoginXbox: signInForName(owner); break;
         default: break;
         }
     }, fresh ? kTitleChoose : kTitleWho);

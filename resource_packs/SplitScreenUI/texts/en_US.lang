@@ -8,6 +8,7 @@ splitscreen.layout.top=Top and bottom
 splitscreen.layout.side=Side by side
 splitscreen.done=Done
 splitscreen.newPlayer=New player
+splitscreen.loginXbox=Login with Xbox
 splitscreen.tag.you=You
 splitscreen.tag.player1=Player 1
 splitscreen.tag.playing=Playing

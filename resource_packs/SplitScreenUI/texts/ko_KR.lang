@@ -8,6 +8,7 @@ splitscreen.layout.top=위아래
 splitscreen.layout.side=좌우
 splitscreen.done=완료
 splitscreen.newPlayer=새 플레이어
+splitscreen.loginXbox=Xbox로 로그인
 splitscreen.tag.you=나
 splitscreen.tag.player1=플레이어 1
 splitscreen.tag.playing=플레이 중

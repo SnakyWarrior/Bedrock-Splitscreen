@@ -8,6 +8,7 @@ splitscreen.layout.top=上下
 splitscreen.layout.side=左右
 splitscreen.done=完成
 splitscreen.newPlayer=新玩家
+splitscreen.loginXbox=使用 Xbox 登录
 splitscreen.tag.you=你
 splitscreen.tag.player1=玩家 1
 splitscreen.tag.playing=游戏中
