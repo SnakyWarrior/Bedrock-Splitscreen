@@ -2426,6 +2426,22 @@ static ll::memory::FuncPtr gStartWorldOrig = nullptr;
 static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType authType, RawGameServerToken* token) {
     note("login: player {} enters with auth type {} and token {}", self ? int(self->getClientSubId()) + 1 : 0, int(authType),
          token ? tokenShape(token->mValue) : std::string("none"));
+    if (token) { // research: the token's claims (its middle, base64url JSON), without the signature
+        auto const& t = token->mValue;
+        auto        a1 = t.find('.'), a2 = a1 == std::string::npos ? a1 : t.find('.', a1 + 1);
+        if (a2 != std::string::npos) {
+            std::string b64 = t.substr(a1 + 1, a2 - a1 - 1), json;
+            int         val = 0, bits = -8;
+            for (char ch : b64) {
+                int v = ch >= 'A' && ch <= 'Z' ? ch - 'A' : ch >= 'a' && ch <= 'z' ? ch - 'a' + 26 : ch >= '0' && ch <= '9' ? ch - '0' + 52
+                      : ch == '-' || ch == '+' ? 62 : ch == '_' || ch == '/' ? 63 : -1;
+                if (v < 0) continue;
+                val = (val << 6) + v, bits += 6;
+                if (bits >= 0) json += char((val >> bits) & 0xFF), bits -= 8;
+            }
+            note("login: token claims {}", json);
+        }
+    }
     reinterpret_cast<void (*)(ClientInstance*, PlayerAuthenticationType, RawGameServerToken*)>(gStartWorldOrig)(self, authType, token);
 }
 
