@@ -357,6 +357,11 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "account2") accountTest(); // test: a second Xbox account for the free controller
     if (cmd == "span") spanMonitors(arg != 0);      // test: the game window over two screens
     if (cmd == "spany") gViewportFromTop = arg != 0; // test: which corner the viewports count from
+    if (cmd == "login") { // test: the player on controller `arg` signs in with the window, as "Login with Xbox"
+        for (auto& [sub, other] : game.getClientInstanceMap())
+            if (other && other->getControllerId() == arg && sub != SubClientId::PrimaryClient) return signInController(sub, arg, -1);
+        return note("trigger login: no split-screen player on controller {}", arg);
+    }
     if (cmd == "slot") { // test: the player on controller `arg` becomes the first saved split-screen account
         for (auto& [sub, other] : game.getClientInstanceMap())
             if (other && other->getControllerId() == arg && sub != SubClientId::PrimaryClient) {
@@ -1287,7 +1292,7 @@ static LRESULT CALLBACK webProc(HWND window, UINT message, WPARAM w, LPARAM l) {
 }
 
 // Returns the authorization code ("" when the window was closed, failed or WebView2 is missing); `available` tells if WebView2 started.
-static std::string webCode(bool& available) {
+static std::string webCode(bool& available, wchar_t const* prompt = L"login") {
     available = false;
     HMODULE loader = LoadLibraryW(L"WebView2Loader.dll");
     auto    create = loader ? reinterpret_cast<decltype(&CreateCoreWebView2EnvironmentWithOptions)>(GetProcAddress(loader, "CreateCoreWebView2EnvironmentWithOptions")) : nullptr;
@@ -1303,7 +1308,8 @@ static std::string webCode(bool& available) {
                                cls.hInstance, nullptr);
     gWebCode.clear();
     auto folder = (MyMod::getInstance().getSelf().getModDir() / "webview").wstring();
-    std::wstring url = L"https://login.live.com/oauth20_authorize.srf?client_id=0000000048183522&response_type=code&prompt=login"
+    std::wstring url = L"https://login.live.com/oauth20_authorize.srf?client_id=0000000048183522&response_type=code&prompt=" + std::wstring(prompt) +
+                       L""
                        L"&scope=service::user.auth.xboxlive.com::MBI_SSL&redirect_uri=https%3A%2F%2Flogin.live.com%2Foauth20_desktop.srf";
     bool started = false;
     HRESULT hr = create(nullptr, folder.c_str(), nullptr,
@@ -1498,7 +1504,7 @@ static void signInSaved(SavedSlot saved, std::function<void(uint64_t xuid, std::
 static void signInForSlot(std::function<void(uint64_t xuid, std::string gamertag, std::string userToken)> done) {
     std::thread([done = std::move(done)] {
         bool        available = false;
-        auto        code      = webCode(available);
+        auto        code      = webCode(available, L"select_account"); // a remembered account is one click
         uint64_t    xuid      = 0;
         std::string gamertag, userToken;
         if (!available) note("account: WebView2 is not installed: can't show a sign-in window for this player");
