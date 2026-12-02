@@ -75,6 +75,8 @@ The mod writes `config.json` next to itself the first time it runs:
 
 - `askAccount`: `true` shows the Windows Xbox sign-in window every time the game starts, so you can pick the account (it must own Minecraft). `false` keeps the Xbox app's account.
 
+To change the account while the game runs, outside a world: Settings > Profile > **Sign out** (or **Switch accounts**). The mod shows these buttons, which the game hides on Windows, and the Windows sign-in window appears when the game signs in again.
+
 ## Troubleshooting
 
 The mod writes a log to `mods\SplitScreenMod\splitscreen.log`; the run before is kept as `splitscreen.prev.log`, so after a crash attach that one. If controllers go to the wrong player, press **F9** in the game first: it writes which controller belongs to which player into the log. Please attach the log when you [report a problem](../../issues/new/choose).

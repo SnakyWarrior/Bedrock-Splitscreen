@@ -1,0 +1,13 @@
+{
+  "namespace": "general_section",
+
+  // Settings > Profile: the game hides "Switch accounts" and "Sign out" on Windows (its variables
+  // $ignore_profile_switch_account_button / $ignore_profile_sign_out_button are set by the game's code). They are shown
+  // again: signing out makes the game ask for an account again, and the mod shows the Windows account picker for it.
+  "account_section/switch_accounts": {
+    "ignored": false
+  },
+  "account_section/sign_out": {
+    "ignored": false
+  }
+}

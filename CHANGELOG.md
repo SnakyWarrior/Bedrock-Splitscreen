@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Settings > Profile shows **Sign out** and **Switch accounts** (the game hides them on Windows); the game's next sign-in shows the Windows account picker.
 - `askAccount` in the mod's `config.json` (off by default): the game shows Windows' Xbox sign-in window at start, so each game instance can use its own account instead of the Xbox app's.
 - The game's own settings show their split screen options: Video > Split Screen (top and bottom or side by side), the split screen HUD opacity and player names.
 

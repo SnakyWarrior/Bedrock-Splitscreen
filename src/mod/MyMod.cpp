@@ -900,9 +900,15 @@ static bool configFlag(char const* name) {
     return value != std::string::npos && text.compare(value, 4, "true") == 0;
 }
 
+// The game's own sign-in at start is XUserAddAsync(1) (twice: 0.x log). "askAccount" shows the picker for those; any
+// later call (the game signing in again after "Sign out" in the settings) shows it always.
+static bool             gAsk = false;
+static std::atomic<int> gAddCalls{0};
 static long addAsyncDetour(int options, void* block) {
-    if (options == 1) note("account: the game asks for the default account: asking for the account picker instead");
-    return reinterpret_cast<long (*)(int, void*)>(gAddAsync)(options == 1 ? 0 : options, block);
+    int  call   = ++gAddCalls;
+    bool picker = options == 1 && (gAsk || call > 2);
+    note("account: XUserAddAsync(options {}) call {}{}", options, call, picker ? ": asking for the account picker instead" : "");
+    return reinterpret_cast<long (*)(int, void*)>(gAddAsync)(picker ? 0 : options, block);
 }
 
 // The wrapper that asks the interface `guid` for its virtual function at `slot`, or 0 (none, or several).
@@ -973,14 +979,15 @@ static void install() {
         std::filesystem::create_directories(file.parent_path(), ignored);
         std::ofstream(file) << "{\n  \"askAccount\": false\n}\n";
     }
-    if (!configFlag("askAccount")) return note("account: askAccount is off: the game uses the Xbox app's account");
+    gAsk    = configFlag("askAccount");
     auto fn = findAddAsync();
     if (!fn) return note("account: the game's XUserAddAsync was not found: no account picker");
     if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(fn), reinterpret_cast<ll::memory::FuncPtr>(&addAsyncDetour), &gAddAsync,
                          ll::memory::HookPriority::Normal)
         != 0)
         return note("account: ERROR: could not hook XUserAddAsync");
-    note("account: askAccount is on: the game shows the Windows account picker at start (XUserAddAsync at rva {:X})", fn - gameBase());
+    note("account: XUserAddAsync at rva {:X}; askAccount is {}", fn - gameBase(),
+         gAsk ? "on: the Windows account picker shows at start" : "off: the Xbox app's account is used at start");
 }
 } // namespace account
 
