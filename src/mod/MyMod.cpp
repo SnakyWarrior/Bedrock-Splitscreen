@@ -1011,7 +1011,7 @@ static void showSignOutRow() {
 // asks for (PlayFab, Realms, Xbox Live...) are made from that account. The game's user handle stays the real one (the
 // Xbox services library uses it inside the runtime) but the Xbox id and the tokens it gets are the own account's.
 namespace own {
-static constexpr char const* kClient = "00000000441cc96b"; // the public client id of Minecraft's sign-in (as launchers use)
+static constexpr char const* kClient = "0000000048183522"; // the public client id of Minecraft for Android (Bedrock)
 static std::mutex            gLock;
 static std::string           gRefresh, gGamertag, gUserToken;
 static uint64_t              gXuid       = 0;
@@ -1219,8 +1219,34 @@ static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
 // The Xbox services library asks the runtime for the real user's id itself, so its web addresses (xuid(...)) carry the
 // real id: libHttpClient's HCHttpCallRequestSetUrl(call, method, url) gets the own id put in.
 static ll::memory::FuncPtr gSetUrl = nullptr;
+static ll::memory::FuncPtr gSetBytes = nullptr, gSetString = nullptr;
+// The same for request bodies (the profile request lists the ids in its body). Both ids have the same length.
+static std::string withOwnId(char const* data, size_t size) {
+    std::string text(data, size);
+    auto        real = gRealXuid.load();
+    if (!real) return text;
+    auto from = fmt::format("{}", real), to = fmt::format("{}", gXuid);
+    for (auto at = text.find(from); at != std::string::npos; at = text.find(from, at + to.size())) text.replace(at, from.size(), to);
+    return text;
+}
+static uint64_t setBytesDetour(uint64_t call, uint64_t data, uint64_t size, uint64_t d) {
+    if (gActive && data && size < (1 << 20)) {
+        auto text = withOwnId(reinterpret_cast<char const*>(data), size_t(uint32_t(size)));
+        return reinterpret_cast<Fn4>(gSetBytes)(call, reinterpret_cast<uint64_t>(text.data()), text.size(), d);
+    }
+    return reinterpret_cast<Fn4>(gSetBytes)(call, data, size, d);
+}
+static uint64_t setStringDetour(uint64_t call, uint64_t data, uint64_t c, uint64_t d) {
+    if (gActive && data) {
+        auto text = withOwnId(reinterpret_cast<char const*>(data), std::strlen(reinterpret_cast<char const*>(data)));
+        return reinterpret_cast<Fn4>(gSetString)(call, reinterpret_cast<uint64_t>(text.c_str()), c, d);
+    }
+    return reinterpret_cast<Fn4>(gSetString)(call, data, c, d);
+}
 static uint64_t            setUrlDetour(uint64_t call, uint64_t method, uint64_t url, uint64_t d) {
     auto real = gRealXuid.load();
+    static std::atomic<int> seen{0};
+    if (url && ++seen <= 6) note("account: web address {}", std::string(reinterpret_cast<char const*>(url)).substr(0, 90));
     if (gActive && real && url) {
         std::string text(reinterpret_cast<char const*>(url));
         auto        from = fmt::format("xuid({})", real), to = fmt::format("xuid({})", gXuid);
@@ -1314,6 +1340,10 @@ static void install() {
     if (auto lib = GetModuleHandleA("libHttpClient.dll"))
         if (auto fn = reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetUrl"))) ok = hookFn(fn, &setUrlDetour, &gSetUrl) && ok;
         else note("account: libHttpClient's HCHttpCallRequestSetUrl was not found");
+    if (auto lib = GetModuleHandleA("libHttpClient.dll")) {
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetRequestBodyBytes")), &setBytesDetour, &gSetBytes);
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetRequestBodyString")), &setStringDetour, &gSetString);
+    }
     note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this id and its tokens" : "ERROR: some of the game's user functions were not found");
     if (!ok) gActive = false;
 }
