@@ -1,13 +1,20 @@
 {
   "namespace": "general_section",
 
-  // Settings > Profile: the game hides "Switch accounts" and "Sign out" on Windows (its variables
-  // $ignore_profile_switch_account_button / $ignore_profile_sign_out_button are set by the game's code). They are shown
-  // again: signing out makes the game ask for an account again, and the mod shows the Windows account picker for it.
-  "account_section/switch_accounts": {
-    "ignored": false
-  },
-  "account_section/sign_out": {
-    "ignored": false
+  // Settings > Profile: the game hides "Switch accounts" and "Sign out" on Windows (the controls have
+  // "ignored": $ignore_profile_..._button, set by the game's code, so overriding "ignored" does not stick). Two extra
+  // copies of the same panels are added to the section instead. Signing out makes the game ask for an account again,
+  // and the mod shows the Windows account picker for it.
+  "account_section": {
+    "modifications": [
+      {
+        "array_name": "controls",
+        "operation": "insert_back",
+        "value": [
+          { "mod_switch_accounts@general_section.switch_accounts_panel": {} },
+          { "mod_sign_out@general_section.sign_out_panel": {} }
+        ]
+      }
+    ]
   }
 }
