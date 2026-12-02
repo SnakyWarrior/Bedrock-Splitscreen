@@ -18,6 +18,7 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 - **Player 1 keeps keyboard and mouse.** A controller only plays as player 1 when you choose that. A controller that is already connected when you enter a world waits for you to press start.
 - **One controller per player.** A controller that reconnects can pick up the player who lost theirs. A player whose controller stays disconnected for 20 seconds leaves; the game's "Controller lost connection" prompt counts down the seconds.
 - **In your language.** The menus follow the game's language: English, Greek, Chinese (simplified and traditional), Japanese, Korean, German, French, Spanish, Portuguese, Russian, Ukrainian, Italian, Polish and Turkish.
+- **Your own Xbox account per game instance.** Set `"askAccount": true` in the mod's `config.json` and the game shows Windows' own Xbox sign-in window at start (with "Sign in with a different account") instead of silently using the Xbox app's account. Each LeviLauncher instance has its own mods folder, so each can use a different account.
 - **Made to survive updates.** The mod finds the places it needs by the shape of the game code, not by fixed addresses, so a new game version normally needs only a rebuild against the matching LeviLamina.
 
 ## Screenshots
@@ -61,6 +62,18 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 4. In the pause menu, press the name tag button under Save & Quit to change the layout, swap or remove players.
 
 To leave, press the red X next to the player in the Split screen menu, or unplug or switch off that controller: the "Controller lost connection" prompt counts down, and after 20 seconds the player is removed. Plug a controller back in before that to pick up the player again.
+
+## Settings
+
+The mod writes `config.json` next to itself the first time it runs:
+
+```json
+{
+  "askAccount": false
+}
+```
+
+- `askAccount`: `true` shows the Windows Xbox sign-in window every time the game starts, so you can pick the account (it must own Minecraft). `false` keeps the Xbox app's account.
 
 ## Troubleshooting
 

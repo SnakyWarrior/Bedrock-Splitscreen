@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -328,11 +329,9 @@ static void popIfTop(Stack const& stack, std::string_view name) {
 
 static void dumpPlayers(IMinecraftGame& game);
 static void spanMonitors(bool on);
-static void signInTest(int options);
 static std::atomic_bool gViewportFromTop = true;
 
 static void runTrigger(std::string const& cmd, int arg) {
-    if (cmd == "signin") return signInTest(arg); // experiment: sign in another Xbox account (0: with the account picker)
     auto client = ll::service::getClientInstance();
     if (!client) return note("trigger {}: no client instance", cmd);
     auto& game = client->getMinecraftGame();
@@ -883,44 +882,83 @@ MyMod& MyMod::getInstance() {
 static std::atomic_bool      gPlatformHooked = false;
 static auto fn(auto f) { return reinterpret_cast<ll::memory::FuncPtr>(f); }
 
-// ---- Experiment: can a second Xbox account be signed in through the Game Development Kit? ----
-// XUserAddAsync(None) shows the account picker (the default user is added silently otherwise). The result is only
-// logged: who signed in, and whether the account differs from the one the game uses.
-static void signInTest(int options) {
-    std::thread([options] {
-        HMODULE runtime = GetModuleHandleW(L"XGameRuntime.dll");
-        if (!runtime) runtime = LoadLibraryW(L"XGameRuntime.dll");
-        if (!runtime) return note("signin: XGameRuntime.dll is not loaded");
-        auto add       = reinterpret_cast<long (*)(int, void*)>(GetProcAddress(runtime, "XUserAddAsync"));
-        auto addResult = reinterpret_cast<long (*)(void*, void**)>(GetProcAddress(runtime, "XUserAddResult"));
-        auto status    = reinterpret_cast<long (*)(void*, int)>(GetProcAddress(runtime, "XAsyncGetStatus"));
-        auto gamertag  = reinterpret_cast<long (*)(void*, int, size_t, char*, size_t*)>(GetProcAddress(runtime, "XUserGetGamertag"));
-        auto localId   = reinterpret_cast<long (*)(void*, uint64_t*)>(GetProcAddress(runtime, "XUserGetLocalId"));
-        auto isGuest   = reinterpret_cast<long (*)(void*, bool*)>(GetProcAddress(runtime, "XUserGetIsGuest"));
-        note("signin: XUserAddAsync {} XUserAddResult {} XAsyncGetStatus {} XUserGetGamertag {} XUserGetLocalId {}", bool(add),
-             bool(addResult), bool(status), bool(gamertag), bool(localId));
-        if (!add || !addResult || !status) return;
-        alignas(8) unsigned char block[64] = {}; // XAsyncBlock: queue, context, callback, 32 bytes of its own
-        long hr = add(options, block);
-        note("signin: XUserAddAsync({}) started: 0x{:X}", options, unsigned(hr));
-        if (hr < 0) return;
-        hr = status(block, 1); // waits for the account picker
-        void* user = nullptr;
-        long  got  = hr >= 0 ? addResult(block, &user) : hr;
-        note("signin: finished: status 0x{:X}, result 0x{:X}, user {}", unsigned(hr), unsigned(got), user);
-        if (got < 0 || !user) return;
-        for (int kind = 0; kind <= 3 && gamertag; ++kind) { // classic, modern, modern with suffix, unique modern
-            char   text[128] = {};
-            size_t used      = 0;
-            long   r         = gamertag(user, kind, sizeof text, text, &used);
-            note("signin: gamertag kind {}: 0x{:X} \"{}\"", kind, unsigned(r), text);
-        }
-        uint64_t id = 0;
-        if (localId && localId(user, &id) >= 0) note("signin: local id {}", id);
-        bool guest = false;
-        if (isGuest && isGuest(user, &guest) >= 0) note("signin: guest {}", guest);
-    }).detach();
+// ---- Choosing the Xbox account ----
+// At start the game signs in the account of the Windows Xbox app: XUserAddAsync(options 1, "add the default user
+// silently"). With "askAccount": true in config.json the game asks with options 0 instead, and Windows shows its own
+// Xbox sign-in window ("Sign in with a different account"). Every game instance (every mods folder) has its own
+// config.json, so each can use its own account.
+// The Game Runtime has no exports: its functions are small wrappers in the game's exe that ask one interface for a
+// virtual function. XUserAddAsync is the wrapper that asks interface 01acd177-91f9-4763-a38e-ccbb55ce32e0 for the
+// function at +0x38 (found by that, as the addresses change with every game version).
+namespace account {
+static ll::memory::FuncPtr gAddAsync = nullptr;
+
+static bool configFlag(char const* name) {
+    std::ifstream in(MyMod::getInstance().getSelf().getModDir() / "config.json");
+    std::string   text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto          at = text.find(std::string("\"") + name + "\"");
+    if (at == std::string::npos) return false;
+    auto colon = text.find(':', at);
+    if (colon == std::string::npos) return false;
+    auto value = text.find_first_not_of(" \t\r\n", colon + 1);
+    return value != std::string::npos && text.compare(value, 4, "true") == 0;
 }
+
+static long addAsyncDetour(int options, void* block) {
+    if (options == 1) note("account: the game asks for the default account: asking for the account picker instead");
+    return reinterpret_cast<long (*)(int, void*)>(gAddAsync)(options == 1 ? 0 : options, block);
+}
+
+static uintptr_t findAddAsync() {
+    static constexpr uint8_t guid[16] = {0x77, 0xD1, 0xAC, 0x01, 0xF9, 0x91, 0x63, 0x47, 0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0};
+    auto [rdata, rdataEnd] = imageSection(".rdata");
+    auto [text, textEnd]   = imageSection(".text");
+    if (!rdata || !text) return 0;
+    std::set<uintptr_t> guids;
+    for (auto* at = reinterpret_cast<uint8_t const*>(rdata); at < reinterpret_cast<uint8_t const*>(rdataEnd);) {
+        at = std::search(at, reinterpret_cast<uint8_t const*>(rdataEnd), std::begin(guid), std::end(guid));
+        if (at >= reinterpret_cast<uint8_t const*>(rdataEnd)) break;
+        guids.insert(reinterpret_cast<uintptr_t>(at));
+        at += 16;
+    }
+    uintptr_t found      = 0;
+    int       candidates = 0;
+    auto*     code       = reinterpret_cast<uint8_t const*>(text);
+    for (size_t i = 0; text + i + 7 <= textEnd; ++i) {
+        if ((code[i] & 0xFB) != 0x48 || code[i + 1] != 0x8D || (code[i + 2] & 0xC7) != 0x05) continue; // lea r64, [rip+disp]
+        if (!guids.contains(text + i + 7 + *reinterpret_cast<int32_t const*>(code + i + 3))) continue;
+        uintptr_t begin = 0;
+        auto      fn    = functionAt(text + i, begin);
+        if (!fn || begin == found) continue;
+        size_t size = fn->EndAddress - fn->BeginAddress;
+        if (size > 0x100) continue;
+        auto* body   = reinterpret_cast<uint8_t const*>(begin);
+        bool  slot38 = false; // mov rax, [rax+0x38]
+        for (size_t k = 0; k + 4 <= size; ++k) slot38 |= body[k] == 0x48 && body[k + 1] == 0x8B && body[k + 2] == 0x40 && body[k + 3] == 0x38;
+        if (!slot38) continue;
+        found = begin;
+        ++candidates;
+    }
+    return candidates == 1 ? found : 0;
+}
+
+static void install() {
+    auto file = MyMod::getInstance().getSelf().getModDir() / "config.json";
+    if (!std::filesystem::exists(file)) {
+        std::error_code ignored;
+        std::filesystem::create_directories(file.parent_path(), ignored);
+        std::ofstream(file) << "{\n  \"askAccount\": false\n}\n";
+    }
+    if (!configFlag("askAccount")) return note("account: askAccount is off: the game uses the Xbox app's account");
+    auto fn = findAddAsync();
+    if (!fn) return note("account: the game's XUserAddAsync was not found: no account picker");
+    if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(fn), reinterpret_cast<ll::memory::FuncPtr>(&addAsyncDetour), &gAddAsync,
+                         ll::memory::HookPriority::Normal)
+        != 0)
+        return note("account: ERROR: could not hook XUserAddAsync");
+    note("account: askAccount is on: the game shows the Windows account picker at start (XUserAddAsync at rva {:X})", fn - gameBase());
+}
+} // namespace account
 
 // ---- Two monitors: the game window spans two screens, and players 1 and 2 each get one of them ----
 // The window is made as big as the two screens together (the game keeps it at the size of one screen otherwise),
@@ -1890,6 +1928,7 @@ LL_AUTO_TYPE_INSTANCE_HOOK(
 
 bool MyMod::load() {
     note("SplitScreenMod loading");
+    account::install();
     gLlClient = findLlClientVar(); // checked in enable(), once the client exists
     if (auto cb = findDeviceCallback()) {
         ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(cb), reinterpret_cast<ll::memory::FuncPtr>(&deviceCallbackDetour),
