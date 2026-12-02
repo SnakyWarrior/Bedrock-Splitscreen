@@ -1207,10 +1207,31 @@ static void login() {
 using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 static ll::memory::FuncPtr gGetId = nullptr;
 // XUserGetId(user, uint64_t* xuid)
+static std::atomic<uint64_t> gRealXuid{0};
 static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    if (!gActive || !b) return reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
+    auto hr = reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
+    if (!gActive || !b || int32_t(hr) < 0) return hr;
+    if (auto real = *reinterpret_cast<uint64_t*>(b); real != gXuid) gRealXuid = real;
     *reinterpret_cast<uint64_t*>(b) = gXuid;
-    return 0;
+    return hr;
+}
+
+// The Xbox services library asks the runtime for the real user's id itself, so its web addresses (xuid(...)) carry the
+// real id: libHttpClient's HCHttpCallRequestSetUrl(call, method, url) gets the own id put in.
+static ll::memory::FuncPtr gSetUrl = nullptr;
+static uint64_t            setUrlDetour(uint64_t call, uint64_t method, uint64_t url, uint64_t d) {
+    auto real = gRealXuid.load();
+    if (gActive && real && url) {
+        std::string text(reinterpret_cast<char const*>(url));
+        auto        from = fmt::format("xuid({})", real), to = fmt::format("xuid({})", gXuid);
+        if (auto at = text.find(from); at != std::string::npos) {
+            while (at != std::string::npos) text.replace(at, from.size(), to), at = text.find(from, at + to.size());
+            static std::atomic<int> count{0};
+            if (++count <= 5) note("account: web address with the own id: {}", text);
+            return reinterpret_cast<Fn4>(gSetUrl)(call, method, reinterpret_cast<uint64_t>(text.c_str()), d);
+        }
+    }
+    return reinterpret_cast<Fn4>(gSetUrl)(call, method, url, d);
 }
 
 // XUserGetTokenAndSignatureAsync / ...ResultSize / ...Result: the async operation runs for the real user (it gives the
@@ -1290,6 +1311,9 @@ static void install() {
     bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
               && hookFn(findWrapper(kUserGuid, 0xC0), &sizeDetour, &gSizeOrig) && hookFn(findWrapper(kUserGuid, 0xC8), &resultDetour, &gResultOrig);
+    if (auto lib = GetModuleHandleA("libHttpClient.dll"))
+        if (auto fn = reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetUrl"))) ok = hookFn(fn, &setUrlDetour, &gSetUrl) && ok;
+        else note("account: libHttpClient's HCHttpCallRequestSetUrl was not found");
     note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this id and its tokens" : "ERROR: some of the game's user functions were not found");
     if (!ok) gActive = false;
 }
