@@ -1088,6 +1088,17 @@ static std::string urlEncode(std::string const& in) {
     return out;
 }
 
+static std::string urlDecode(std::string const& in) {
+    std::string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            out += char(std::strtol(in.substr(i + 1, 2).c_str(), nullptr, 16));
+            i += 2;
+        } else out += in[i];
+    }
+    return out;
+}
+
 // One HTTPS POST. Returns the status (0 when the request failed) and the body.
 static std::pair<int, std::string> post(std::wstring const& host, std::wstring const& path, std::string const& body, bool json) {
     std::pair<int, std::string> result{0, {}};
@@ -1325,7 +1336,7 @@ static std::string webCode(bool& available) {
     if (gWebController) gWebController->Release(), gWebController = nullptr;
     std::string code;
     for (wchar_t c : gWebCode) code += c < 128 ? char(c) : '?';
-    return code;
+    return urlDecode(code); // the code in the redirect URL is percent-encoded (e.g. "%3D" for "="); webLogin() re-encodes it to send
 }
 
 static bool webLogin() {
