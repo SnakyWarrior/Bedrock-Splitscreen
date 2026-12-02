@@ -965,12 +965,30 @@ static void* makeStub(int index) {
     return at;
 }
 
+// Wrapper #18 is XUserAddAsync(options, XAsyncBlock*): the game asks for options 1 (add the default user silently:
+// the Xbox app's account). With "ask" in account.txt next to the mod it asks with 0 instead, which shows the account
+// picker, so every game instance (every mod folder) can use its own account.
+static constexpr size_t kAddAsync = 18;
+static bool             gAsk      = false;
+static long addAsyncDetour(int options, void* block) {
+    note("xtrace: XUserAddAsync(options {}) {}", options, gAsk && options == 1 ? "-> asking for the account picker (options 0)" : "");
+    if (gAsk && options == 1) options = 0;
+    return reinterpret_cast<long (*)(int, void*)>(gOrigin[kAddAsync])(options, block);
+}
+
 static void install() {
+    {
+        std::ifstream in(MyMod::getInstance().getSelf().getModDir() / "account.txt");
+        std::string   word;
+        gAsk = in && (in >> word) && word == "ask";
+        note("xtrace: the account picker is {}", gAsk ? "on (account.txt says ask)" : "off");
+    }
     int hooked = 0;
     for (size_t i = 0; i < std::size(kWrappers); ++i) {
         auto target = reinterpret_cast<ll::memory::FuncPtr>(gameBase() + kWrappers[i]);
-        if (ll::memory::hook(target, reinterpret_cast<ll::memory::FuncPtr>(makeStub(int(i))), &gOrigin[i], ll::memory::HookPriority::Normal) == 0)
-            ++hooked;
+        auto detour = i == kAddAsync ? reinterpret_cast<ll::memory::FuncPtr>(&addAsyncDetour)
+                                     : reinterpret_cast<ll::memory::FuncPtr>(makeStub(int(i)));
+        if (ll::memory::hook(target, detour, &gOrigin[i], ll::memory::HookPriority::Normal) == 0) ++hooked;
     }
     note("xtrace: {} of {} wrappers hooked", hooked, std::size(kWrappers));
 }
