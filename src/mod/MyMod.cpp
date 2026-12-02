@@ -924,7 +924,7 @@ static void login(std::function<void(bool)> done);
 extern std::mutex                gCancelLock;
 extern std::set<uint64_t>        gCancel;
 } // namespace own
-static constexpr uint64_t kCancelled = 0x800704C7; // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+static constexpr uint64_t kCancelled = 0x89245550; // E_GAMEUSER_NO_DEFAULT_USER: no one is signed in on this PC (the game then offers Sign in)
 static long addAsyncDetour(int options, void* block) {
     int  call   = ++gAddCalls;
     if (gNeedLogin) {
