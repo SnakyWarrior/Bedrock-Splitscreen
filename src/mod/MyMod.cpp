@@ -1218,6 +1218,65 @@ static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
 
 // The Xbox services library asks the runtime for the real user's id itself, so its web addresses (xuid(...)) carry the
 // real id: libHttpClient's HCHttpCallRequestSetUrl(call, method, url) gets the own id put in.
+// The Xbox services run inside the Game Runtime, below libHttpClient's hooks: the own id is put into their web
+// requests at the WinHTTP calls (the address and the request body; both ids are 16 digits long).
+static ll::memory::FuncPtr gWhConnect = nullptr, gWhOpen = nullptr, gWhSend = nullptr, gWhWrite = nullptr;
+static std::mutex          gHostLock;
+static std::map<void*, std::wstring> gHosts;
+static void* whConnectDetour(void* session, wchar_t const* server, uint16_t port, uint32_t reserved) {
+    void* handle = reinterpret_cast<void* (*)(void*, wchar_t const*, uint16_t, uint32_t)>(gWhConnect)(session, server, port, reserved);
+    if (handle && server) {
+        std::lock_guard lock(gHostLock);
+        gHosts[handle] = server;
+    }
+    return handle;
+}
+static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* object, wchar_t const* version, wchar_t const* referrer, wchar_t const** types,
+                          uint32_t flags) {
+    static std::atomic<int> seen{0};
+    std::wstring            path = object ? object : L"";
+    auto                    real = gRealXuid.load();
+    if (gActive && real && !path.empty()) {
+        auto from = std::to_wstring(real), to = std::to_wstring(gXuid);
+        for (auto at = path.find(from); at != std::wstring::npos; at = path.find(from, at + to.size())) path.replace(at, from.size(), to);
+    }
+    if (++seen <= 150) {
+        std::wstring host;
+        {
+            std::lock_guard lock(gHostLock);
+            if (auto it = gHosts.find(connection); it != gHosts.end()) host = it->second;
+        }
+        if (host.find(L"xboxlive") != std::wstring::npos || host.find(L"playfab") != std::wstring::npos || host.find(L"realms") != std::wstring::npos
+            || host.find(L"minecraft") != std::wstring::npos) {
+            std::string line;
+            for (wchar_t c : host + L" " + (verb ? verb : L"GET") + L" " + path.substr(0, 90)) line += c < 128 ? char(c) : '?';
+            note("account: net {}", line);
+        }
+    }
+    return reinterpret_cast<void* (*)(void*, wchar_t const*, wchar_t const*, wchar_t const*, wchar_t const*, wchar_t const**, uint32_t)>(gWhOpen)(
+        connection, verb, path.empty() ? object : path.c_str(), version, referrer, types, flags);
+}
+static void rewriteBody(void* data, uint32_t size) {
+    auto real = gRealXuid.load();
+    if (!gActive || !real || !data || !size || size > (1u << 20)) return;
+    auto from = std::to_string(real), to = std::to_string(gXuid);
+    auto* text = static_cast<char*>(data);
+    for (uint32_t i = 0; i + from.size() <= size; ++i)
+        if (std::memcmp(text + i, from.data(), from.size()) == 0) {
+            std::memcpy(text + i, to.data(), to.size());
+            i += uint32_t(from.size()) - 1;
+        }
+}
+static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersLength, void* optional, uint32_t optionalLength, uint32_t total, uintptr_t context) {
+    rewriteBody(optional, optionalLength);
+    return reinterpret_cast<int (*)(void*, wchar_t const*, uint32_t, void*, uint32_t, uint32_t, uintptr_t)>(gWhSend)(request, headers, headersLength, optional, optionalLength, total,
+                                                                                                                    context);
+}
+static int whWriteDetour(void* request, void* data, uint32_t size, uint32_t* written) {
+    rewriteBody(data, size);
+    return reinterpret_cast<int (*)(void*, void*, uint32_t, uint32_t*)>(gWhWrite)(request, data, size, written);
+}
+
 static ll::memory::FuncPtr gSetUrl = nullptr;
 static ll::memory::FuncPtr gSetBytes = nullptr, gSetString = nullptr;
 // The same for request bodies (the profile request lists the ids in its body). Both ids have the same length.
@@ -1340,6 +1399,12 @@ static void install() {
     if (auto lib = GetModuleHandleA("libHttpClient.dll"))
         if (auto fn = reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetUrl"))) ok = hookFn(fn, &setUrlDetour, &gSetUrl) && ok;
         else note("account: libHttpClient's HCHttpCallRequestSetUrl was not found");
+    if (auto lib = GetModuleHandleA("winhttp.dll")) {
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpConnect")), &whConnectDetour, &gWhConnect);
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpOpenRequest")), &whOpenDetour, &gWhOpen);
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpSendRequest")), &whSendDetour, &gWhSend);
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpWriteData")), &whWriteDetour, &gWhWrite);
+    }
     if (auto lib = GetModuleHandleA("libHttpClient.dll")) {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetRequestBodyBytes")), &setBytesDetour, &gSetBytes);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetRequestBodyString")), &setStringDetour, &gSetString);
