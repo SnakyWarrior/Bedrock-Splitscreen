@@ -2420,15 +2420,13 @@ static void traceUserManager(IMinecraftGame& game) {
 // Research: how player 1 and a split-screen player enter the world (auth type and game server token), to give a slot
 // account's player its own token later. Only the token's start and length are logged.
 static std::string tokenShape(std::string const& t) { return fmt::format("{} chars, starts '{}'", t.size(), t.substr(0, 14)); }
-LL_TYPE_INSTANCE_HOOK(StartPrimaryHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::_startWorldPrimaryClient, void,
-                      PlayerAuthenticationType authType, RawGameServerToken&& token) {
-    note("login: player 1 enters with auth type {} and token {}", int(authType), tokenShape(token.mValue));
-    origin(authType, std::move(token));
-}
-LL_TYPE_INSTANCE_HOOK(StartSubHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::_startWorldSubClient, void,
-                      PlayerAuthenticationType authType, RawGameServerToken&& token) {
-    note("login: a split-screen player enters with auth type {} and token {}", int(authType), tokenShape(token.mValue));
-    origin(authType, std::move(token));
+// ClientInstance's "enter the world" (rva 659CA50 in 1.26.60: this, authType, RawGameServerToken&&), for player 1 and
+// for split-screen players alike.
+static ll::memory::FuncPtr gStartWorldOrig = nullptr;
+static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType authType, RawGameServerToken* token) {
+    note("login: player {} enters with auth type {} and token {}", self ? int(self->getClientSubId()) + 1 : 0, int(authType),
+         token ? tokenShape(token->mValue) : std::string("none"));
+    reinterpret_cast<void (*)(ClientInstance*, PlayerAuthenticationType, RawGameServerToken*)>(gStartWorldOrig)(self, authType, token);
 }
 
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
@@ -3198,8 +3196,8 @@ bool MyMod::enable() {
             }
         if (!gTryGetSubId) note("sub id choice not found: picking a saved player will not work");
     }
-    StartPrimaryHook::hook();
-    StartSubHook::hook();
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x659CA50), reinterpret_cast<ll::memory::FuncPtr>(&startWorldDetour),
+                     &gStartWorldOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
