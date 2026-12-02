@@ -900,13 +900,13 @@ static bool configFlag(char const* name) {
     return value != std::string::npos && text.compare(value, 4, "true") == 0;
 }
 
-// The game's own sign-in at start is XUserAddAsync(1) (twice: 0.x log). "askAccount" shows the picker for those; any
+// The game's own sign-in at start is XUserAddAsync(1) (three times). "askAccount" shows the picker for those; any
 // later call (the game signing in again after "Sign out" in the settings) shows it always.
 static bool             gAsk = false;
 static std::atomic<int> gAddCalls{0};
 static long addAsyncDetour(int options, void* block) {
     int  call   = ++gAddCalls;
-    bool picker = options == 1 && (gAsk || call > 2);
+    bool picker = options == 1 && (gAsk || call > 3);
     note("account: XUserAddAsync(options {}) call {}{}", options, call, picker ? ": asking for the account picker instead" : "");
     return reinterpret_cast<long (*)(int, void*)>(gAddAsync)(picker ? 0 : options, block);
 }
