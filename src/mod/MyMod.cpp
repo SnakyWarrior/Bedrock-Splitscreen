@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <Windows.h>
@@ -912,10 +913,10 @@ static long addAsyncDetour(int options, void* block) {
 }
 
 // The wrapper that asks the interface `guid` for its virtual function at `slot`, or 0 (none, or several).
-static uintptr_t findWrapper(uint8_t const (&guid)[16], uint8_t slot) {
+static std::vector<uintptr_t> findWrappers(uint8_t const (&guid)[16], uint8_t slot) {
     auto [rdata, rdataEnd] = imageSection(".rdata");
     auto [text, textEnd]   = imageSection(".text");
-    if (!rdata || !text) return 0;
+    if (!rdata || !text) return {};
     std::set<uintptr_t> guids;
     for (auto* at = reinterpret_cast<uint8_t const*>(rdata); at < reinterpret_cast<uint8_t const*>(rdataEnd);) {
         at = std::search(at, reinterpret_cast<uint8_t const*>(rdataEnd), std::begin(guid), std::end(guid));
@@ -923,15 +924,14 @@ static uintptr_t findWrapper(uint8_t const (&guid)[16], uint8_t slot) {
         guids.insert(reinterpret_cast<uintptr_t>(at));
         at += 16;
     }
-    uintptr_t found      = 0;
-    int       candidates = 0;
-    auto*     code       = reinterpret_cast<uint8_t const*>(text);
+    std::vector<uintptr_t> all;
+    auto*                  code = reinterpret_cast<uint8_t const*>(text);
     for (size_t i = 0; text + i + 7 <= textEnd; ++i) {
         if ((code[i] & 0xFB) != 0x48 || code[i + 1] != 0x8D || (code[i + 2] & 0xC7) != 0x05) continue; // lea r64, [rip+disp]
         if (!guids.contains(text + i + 7 + *reinterpret_cast<int32_t const*>(code + i + 3))) continue;
         uintptr_t begin = 0;
         auto      fn    = functionAt(text + i, begin);
-        if (!fn || begin == found) continue;
+        if (!fn || std::find(all.begin(), all.end(), begin) != all.end()) continue;
         size_t size = fn->EndAddress - fn->BeginAddress;
         if (size > 0x100) continue;
         auto* body   = reinterpret_cast<uint8_t const*>(begin);
@@ -939,10 +939,13 @@ static uintptr_t findWrapper(uint8_t const (&guid)[16], uint8_t slot) {
         for (size_t k = 0; k + 4 <= size; ++k) slot38 |= body[k] == 0x48 && body[k + 1] == 0x8B && ((body[k + 2] == 0x40 && body[k + 3] == slot) ||
                                                                 (slot >= 0x80 && k + 7 <= size && body[k + 2] == 0x80 && body[k + 3] == slot && body[k + 4] == 0));
         if (!slot38) continue;
-        found = begin;
-        ++candidates;
+        all.push_back(begin);
     }
-    return candidates == 1 ? found : 0;
+    return all;
+}
+static uintptr_t findWrapper(uint8_t const (&guid)[16], uint8_t slot) {
+    auto all = findWrappers(guid, slot);
+    return all.size() == 1 ? all[0] : 0;
 }
 
 static constexpr uint8_t kUserGuid[16]  = {0x77, 0xD1, 0xAC, 0x01, 0xF9, 0x91, 0x63, 0x47, 0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0};
@@ -998,6 +1001,50 @@ static void showSignOutRow() {
     note("account: Settings > Account shows the sign-out row (patched rva {:X})", reinterpret_cast<uintptr_t>(found) - gameBase());
 }
 
+// Research: every call of the game's XUser functions with its arguments, result and the memory the second argument
+// points to afterwards, to learn what each function is and what a stand-in user has to answer.
+template <size_t N> struct UserTrace {
+    static inline ll::memory::FuncPtr orig = nullptr;
+    static inline uint8_t             slot = 0;
+    static inline uintptr_t           rva  = 0;
+    static uint64_t detour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+        auto     fn  = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t)>(orig);
+        uint64_t ret = fn(a, b, c, d);
+        static std::atomic<int> count{0};
+        if (++count <= 25) {
+            std::string dump;
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (b > 0x10000 && VirtualQuery(reinterpret_cast<void*>(b), &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && !(mbi.Protect & PAGE_NOACCESS)
+                && reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize >= b + 16) {
+                auto* q = reinterpret_cast<uint8_t const*>(b);
+                for (int i = 0; i < 16; ++i) dump += fmt::format("{:02X}", q[i]);
+                dump += " \"";
+                for (int i = 0; i < 16; ++i) dump += (q[i] >= 32 && q[i] < 127) ? char(q[i]) : '.';
+                dump += "\"";
+            }
+            note("account: user fn slot {:X} (rva {:X}) #{}: a={:X} b={:X} c={:X} d={:X} -> {:X}  [b: {}]", slot, rva, int(count), a, b, c, d, ret, dump);
+        }
+        return ret;
+    }
+};
+template <size_t... I> static void traceUserFns(std::index_sequence<I...>, uint8_t const* slots) {
+    auto one = [&](auto idx) {
+        constexpr size_t N = decltype(idx)::value;
+        for (auto fn : findWrappers(kUserGuid, slots[N])) {
+            if (UserTrace<N>::orig) break;
+            UserTrace<N>::slot = slots[N];
+            UserTrace<N>::rva  = fn - gameBase();
+            ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(fn), reinterpret_cast<ll::memory::FuncPtr>(&UserTrace<N>::detour),
+                             &UserTrace<N>::orig, ll::memory::HookPriority::Normal);
+        }
+    };
+    (one(std::integral_constant<size_t, I>{}), ...);
+}
+static void traceUser() {
+    static constexpr uint8_t slots[] = {0x18, 0x20, 0x28, 0x48, 0x58, 0x60, 0x68, 0x98, 0xA0, 0xC0, 0xC8, 0x108, 0x110};
+    traceUserFns(std::make_index_sequence<std::size(slots)>{}, slots);
+}
+
 // Research: XUserGetTokenAndSignatureAsync(user, options, method, url, headerCount, headers, bodySize, body, block) is
 // how the game gets the Xbox tokens for a web address. Its calls are logged to see which addresses it needs tokens for.
 using TokenFn = long (*)(void*, int, char const*, char const*, size_t, void const*, size_t, void const*, void*);
@@ -1019,6 +1066,7 @@ static void install() {
         std::ofstream(file) << "{\n  \"askAccount\": false\n}\n";
     }
     showSignOutRow();
+    traceUser();
     if (auto token = findWrapper(kUserGuid, 0xB8))
         ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(token), reinterpret_cast<ll::memory::FuncPtr>(&tokenDetour),
                          reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig), ll::memory::HookPriority::Normal);
