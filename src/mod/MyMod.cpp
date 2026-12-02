@@ -1628,6 +1628,7 @@ static void announceChange() {
 static ll::memory::FuncPtr gWhConnect = nullptr, gWhOpen = nullptr, gWhSend = nullptr, gWhWrite = nullptr;
 static std::mutex          gHostLock;
 static std::map<void*, std::wstring> gHosts;
+static std::set<void*>               gAuthRequests;
 static void* whConnectDetour(void* session, wchar_t const* server, uint16_t port, uint32_t reserved) {
     void* handle = reinterpret_cast<void* (*)(void*, wchar_t const*, uint16_t, uint32_t)>(gWhConnect)(session, server, port, reserved);
     if (handle && server) {
@@ -1645,12 +1646,13 @@ static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* 
         auto from = std::to_wstring(real), to = std::to_wstring(gXuid);
         for (auto at = path.find(from); at != std::wstring::npos; at = path.find(from, at + to.size())) path.replace(at, from.size(), to);
     }
-    if (++seen <= 150) {
-        std::wstring host;
-        {
-            std::lock_guard lock(gHostLock);
-            if (auto it = gHosts.find(connection); it != gHosts.end()) host = it->second;
-        }
+    std::wstring host;
+    {
+        std::lock_guard lock(gHostLock);
+        if (auto it = gHosts.find(connection); it != gHosts.end()) host = it->second;
+    }
+    bool auth = host.find(L"authorization") != std::wstring::npos;
+    if (++seen <= 150 || auth) {
         if (host.find(L"xboxlive") != std::wstring::npos || host.find(L"playfab") != std::wstring::npos || host.find(L"realms") != std::wstring::npos
             || host.find(L"minecraft") != std::wstring::npos) {
             std::string line;
@@ -1658,8 +1660,37 @@ static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* 
             note("account: net {}", line);
         }
     }
-    return reinterpret_cast<void* (*)(void*, wchar_t const*, wchar_t const*, wchar_t const*, wchar_t const*, wchar_t const**, uint32_t)>(gWhOpen)(
+    void* request = reinterpret_cast<void* (*)(void*, wchar_t const*, wchar_t const*, wchar_t const*, wchar_t const*, wchar_t const**, uint32_t)>(gWhOpen)(
         connection, verb, path.empty() ? object : path.c_str(), version, referrer, types, flags);
+    if (auth && request) {
+        std::lock_guard lock(gHostLock);
+        gAuthRequests.insert(request);
+    }
+    return request;
+}
+// Research: requests to Minecraft's authorization service (the multiplayer token), their bodies and answers with
+// long values cut.
+static std::string shapeOf(char const* data, size_t size) {
+    std::string shape;
+    bool        inString = false;
+    int         run      = 0;
+    for (size_t i = 0; i < size && shape.size() < 1500; ++i) {
+        char ch = data[i];
+        if (ch == '"') inString = !inString, run = 0;
+        else if (inString && ++run > 40) continue;
+        shape += ch;
+    }
+    return shape;
+}
+static bool isAuthRequest(void* request) {
+    std::lock_guard lock(gHostLock);
+    return gAuthRequests.contains(request);
+}
+static ll::memory::FuncPtr gWhRead = nullptr;
+static int whReadDetour(void* request, void* buffer, uint32_t toRead, uint32_t* read) {
+    int ok = reinterpret_cast<int (*)(void*, void*, uint32_t, uint32_t*)>(gWhRead)(request, buffer, toRead, read);
+    if (ok && read && *read && isAuthRequest(request)) note("login: auth answer {}", shapeOf(static_cast<char const*>(buffer), *read));
+    return ok;
 }
 static void rewriteBody(void* data, uint32_t size) {
     auto real = gRealXuid.load();
@@ -1674,6 +1705,7 @@ static void rewriteBody(void* data, uint32_t size) {
 }
 static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersLength, void* optional, uint32_t optionalLength, uint32_t total, uintptr_t context) {
     rewriteBody(optional, optionalLength);
+    if (optional && optionalLength && isAuthRequest(request)) note("login: auth request {}", shapeOf(static_cast<char const*>(optional), optionalLength));
     if (optional && optionalLength && optionalLength < 4096) { // research: the session/start body, with long values cut
         std::string body(static_cast<char const*>(optional), optionalLength);
         if (body.find("tokenType") != std::string::npos || body.find("\"device\"") != std::string::npos) {
@@ -1909,6 +1941,7 @@ static void install() {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpOpenRequest")), &whOpenDetour, &gWhOpen);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpSendRequest")), &whSendDetour, &gWhSend);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpWriteData")), &whWriteDetour, &gWhWrite);
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpReadData")), &whReadDetour, &gWhRead);
     }
     if (auto lib = GetModuleHandleA("libHttpClient.dll")) {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "HCHttpCallRequestSetRequestBodyBytes")), &setBytesDetour, &gSetBytes);
