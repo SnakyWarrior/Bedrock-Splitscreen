@@ -2341,7 +2341,18 @@ static Player* serverPlayer(SubClientId sub) {
 // Research: the game's user manager (IMinecraftGame vtable +0x198 hands it out) decides at +0xD8 whether a joining
 // controller needs a sign-in first and starts one at +0x50 (see addSubClientInstanceAndAssociateToUser at rva 877380).
 // Both are logged to see why a controller with a slot account does not get a player.
-static ll::memory::FuncPtr gUmNeedsOrig = nullptr, gUmSignInOrig = nullptr;
+static ll::memory::FuncPtr gUmNeedsOrig = nullptr, gUmSignInOrig = nullptr, gUm28Orig = nullptr, gUm130Orig = nullptr;
+// tryGetIdForNewSubClient (rva 876D80) needs +0x28(controller) true and +0x130(controller) false
+static uint64_t um28Detour(void* self, uint64_t controller, uint64_t c, uint64_t d) {
+    auto r = reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUm28Orig)(self, controller, c, d);
+    note("users: +0x28(controller {}) -> {} (must be 1)", int(controller), r & 0xFF);
+    return r;
+}
+static uint64_t um130Detour(void* self, uint64_t controller, uint64_t c, uint64_t d) {
+    auto r = reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUm130Orig)(self, controller, c, d);
+    note("users: +0x130(controller {}) -> {} (must be 0)", int(controller), r & 0xFF);
+    return r;
+}
 static uint64_t umNeedsDetour(void* self, uint64_t controller, uint64_t flag, uint64_t d) {
     auto r = reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUmNeedsOrig)(self, controller, flag, d);
     note("users: +0xD8(controller {}, {}) -> {}", int(controller), flag & 0xFF, r & 0xFF);
@@ -2366,7 +2377,9 @@ static void traceUserManager(IMinecraftGame& game) {
     if (!out.obj) return note("users: no user manager");
     auto vtable = *reinterpret_cast<ll::memory::FuncPtr**>(out.obj);
     for (auto [index, detour, orig] : {std::tuple{0xD8 / 8, reinterpret_cast<ll::memory::FuncPtr>(&umNeedsDetour), &gUmNeedsOrig},
-                                       std::tuple{0x50 / 8, reinterpret_cast<ll::memory::FuncPtr>(&umSignInDetour), &gUmSignInOrig}}) {
+                                       std::tuple{0x50 / 8, reinterpret_cast<ll::memory::FuncPtr>(&umSignInDetour), &gUmSignInOrig},
+                                       std::tuple{0x28 / 8, reinterpret_cast<ll::memory::FuncPtr>(&um28Detour), &gUm28Orig},
+                                       std::tuple{0x130 / 8, reinterpret_cast<ll::memory::FuncPtr>(&um130Detour), &gUm130Orig}}) {
         auto slot = vtable + index;
         *orig     = *slot;
         ll::memory::modify(slot, sizeof(*slot), [&] { *slot = detour; });
