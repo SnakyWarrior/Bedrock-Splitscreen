@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -329,6 +330,7 @@ static void popIfTop(Stack const& stack, std::string_view name) {
 
 static void dumpPlayers(IMinecraftGame& game);
 static void spanMonitors(bool on);
+static void accountTest();
 static std::atomic_bool gViewportFromTop = true;
 
 static void runTrigger(std::string const& cmd, int arg) {
@@ -336,6 +338,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (!client) return note("trigger {}: no client instance", cmd);
     auto& game = client->getMinecraftGame();
     if (cmd == "pads") dumpPlayers(game); // the same as F9
+    if (cmd == "account2") accountTest(); // test: a second Xbox account for the free controller
     if (cmd == "span") spanMonitors(arg != 0);      // test: the game window over two screens
     if (cmd == "spany") gViewportFromTop = arg != 0; // test: which corner the viewports count from
     if (cmd == "join") {
@@ -909,8 +912,8 @@ static long addAsyncDetour(int options, void* block) {
     return reinterpret_cast<long (*)(int, void*)>(gAddAsync)(options == 1 ? 0 : options, block);
 }
 
-static uintptr_t findAddAsync() {
-    static constexpr uint8_t guid[16] = {0x77, 0xD1, 0xAC, 0x01, 0xF9, 0x91, 0x63, 0x47, 0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0};
+// The wrapper that asks the interface `guid` for its virtual function at `slot`, or 0 (none, or several).
+static uintptr_t findWrapper(uint8_t const (&guid)[16], uint8_t slot) {
     auto [rdata, rdataEnd] = imageSection(".rdata");
     auto [text, textEnd]   = imageSection(".text");
     if (!rdata || !text) return 0;
@@ -934,12 +937,40 @@ static uintptr_t findAddAsync() {
         if (size > 0x100) continue;
         auto* body   = reinterpret_cast<uint8_t const*>(begin);
         bool  slot38 = false; // mov rax, [rax+0x38]
-        for (size_t k = 0; k + 4 <= size; ++k) slot38 |= body[k] == 0x48 && body[k + 1] == 0x8B && body[k + 2] == 0x40 && body[k + 3] == 0x38;
+        for (size_t k = 0; k + 4 <= size; ++k) slot38 |= body[k] == 0x48 && body[k + 1] == 0x8B && body[k + 2] == 0x40 && body[k + 3] == slot;
         if (!slot38) continue;
         found = begin;
         ++candidates;
     }
     return candidates == 1 ? found : 0;
+}
+
+static constexpr uint8_t kUserGuid[16]  = {0x77, 0xD1, 0xAC, 0x01, 0xF9, 0x91, 0x63, 0x47, 0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0};
+static constexpr uint8_t kAsyncGuid[16] = {0xCB, 0x7D, 0x3B, 0x07, 0xCF, 0x1F, 0x30, 0x40, 0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28};
+static uintptr_t findAddAsync() { return findWrapper(kUserGuid, 0x38); }
+
+// Signs in another account: the Windows account picker, then the user. `done` runs on that worker thread.
+// XUserAddAsync(options, XAsyncBlock*), XAsyncGetStatus(block, wait) and XUserAddResult(block, XUserHandle*) are the
+// wrappers of the interfaces at slots +0x38 / +0x18 / +0x40.
+static std::atomic<void*> gSecondUser{nullptr};
+static void signIn(std::function<void(void*)> done) {
+    std::thread([done = std::move(done)] {
+        auto add    = reinterpret_cast<long (*)(int, void*)>(gAddAsync ? gAddAsync : reinterpret_cast<ll::memory::FuncPtr>(findWrapper(kUserGuid, 0x38)));
+        auto status = reinterpret_cast<long (*)(void*, int)>(findWrapper(kAsyncGuid, 0x18));
+        auto result = reinterpret_cast<long (*)(void*, void**)>(findWrapper(kUserGuid, 0x40));
+        note("account: sign-in wrappers: add {} status {} result {}", reinterpret_cast<void*>(add), reinterpret_cast<void*>(status),
+             reinterpret_cast<void*>(result));
+        if (!add || !status || !result) return done(nullptr);
+        alignas(16) unsigned char block[64] = {}; // XAsyncBlock
+        long hr = add(0, block);
+        note("account: XUserAddAsync(0) for another account: 0x{:X}", unsigned(hr));
+        if (hr < 0) return done(nullptr);
+        hr = status(block, 1);
+        void* user = nullptr;
+        long  got  = hr >= 0 ? result(block, &user) : hr;
+        note("account: the sign-in finished: status 0x{:X}, result 0x{:X}, user {}", unsigned(hr), unsigned(got), user);
+        done(got >= 0 ? user : nullptr);
+    }).detach();
 }
 
 static void install() {
@@ -1139,12 +1170,18 @@ static uintptr_t findDeviceCallback() {
 // that user's player (player 1), dropping it if player 1 already has a gamepad. Devices without a user take the
 // console route instead: a free player slot, else a new player. So while the game sorts a gamepad, its user lookup
 // (XUserFindForDevice, called only from this callback) reports no user.
-static thread_local bool tHideUser = false;
+static thread_local bool  tHideUser      = false;
+static thread_local void* tUserForDevice = nullptr; // the user the device being connected belongs to (a second account)
 
 using FindUser = long (*)(void const*, void**);
 static FindUser gFindUser = nullptr;
 
 static long findUserDetour(void const* deviceId, void** user) {
+    if (tUserForDevice) {
+        *user = tUserForDevice;
+        note("account: the device is given the signed-in user {}", tUserForDevice);
+        return 0;
+    }
     if (!tHideUser) return gFindUser(deviceId, user);
     *user = nullptr;
     return static_cast<long>(0x8007048F); // HRESULT_FROM_WIN32(ERROR_DEVICE_NOT_CONNECTED)
@@ -1847,7 +1884,8 @@ static void deviceCallbackDetour(uint64_t token, void* context, void* device, ui
     void**     hiddenFirst = nullptr;
     void*      user    = nullptr;
     bool const connecting = pad && handler && (now & 1) && !(before & 1); // GameInputDeviceConnected
-    if (connecting) {
+    bool const chosen     = tUserForDevice != nullptr; // the controller belongs to a second account: no lending
+    if (connecting && !chosen) {
         std::lock_guard lock(*handler->mPlayerInputsLock);
         auto&           inputs = *handler->mPlayerInputs;
         // The user handle is the first field of XsapiHandle (the game's own code tests it there).
@@ -1873,7 +1911,7 @@ static void deviceCallbackDetour(uint64_t token, void* context, void* device, ui
                     break;
                 }
     }
-    tHideUser = pad;
+    tHideUser = pad && !chosen;
     gDeviceCallback(token, context, device, time, now, before);
     tHideUser = false;
     if (lentTo || hiddenFirst) {
@@ -1881,13 +1919,54 @@ static void deviceCallbackDetour(uint64_t token, void* context, void* device, ui
         if (lentTo && *lentTo == user) *lentTo = nullptr;
         if (hiddenFirst && !*hiddenFirst) *hiddenFirst = user;
     }
-    if (connecting) {
+    if (connecting && !chosen) {
         gLastConnect = {token, time, context};
         ll::thread::ClientThreadExecutor::getDefault().executeAfter(
             [device] { onControllerConnected(device); },
             std::chrono::milliseconds(500)
         );
     }
+}
+
+// Experiment: sign in a second Xbox account (the Windows picker), then connect the free controller again as that
+// account's: the game's user lookup for its device answers with the new user. The slots are logged afterwards.
+static void accountTest() {
+    account::signIn([](void* user) {
+        if (!user) return note("account: no second account was signed in");
+        account::gSecondUser = user;
+        ll::thread::ClientThreadExecutor::getDefault().execute([user] {
+            auto client  = ll::service::getClientInstance();
+            auto handler = controllerHandler();
+            if (!client || !handler || !gLastConnect.context) return note("account: the game is not ready for the controller");
+            std::set<int> used;
+            for (auto& [sub, other] : client->getMinecraftGame().getClientInstanceMap())
+                if (other) used.insert(other->getControllerId());
+            void* device = nullptr;
+            int   slot   = -1;
+            {
+                std::lock_guard lock(*handler->mPlayerInputsLock);
+                for (auto& [id, input] : *handler->mPlayerInputs)
+                    if (!used.contains(id) && !gamepadsOf(input).empty()) {
+                        device = gamepadsOf(input).front();
+                        slot   = id;
+                        (void)input.mGamepadSupport.release(); // as newPlayerFor: the device looks new to the game
+                        input.mConnectionState = PlayerInputConnectionState::Disconnected;
+                        break;
+                    }
+            }
+            if (!device) return note("account: no free controller to give the account to");
+            note("account: connecting the controller of slot {} again as the second account", slot);
+            tUserForDevice = user;
+            gDeviceCallback(gLastConnect.token, gLastConnect.context, device, gLastConnect.time, 1, 0);
+            tUserForDevice = nullptr;
+            ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+                [] {
+                    if (auto c = ll::service::getClientInstance()) dumpPlayers(c->getMinecraftGame());
+                },
+                std::chrono::milliseconds(1500)
+            );
+        });
+    });
 }
 
 // LeviLamina remembers the *last* ClientInstance created as "the" client. Players 2-4 get ClientInstances too, so
