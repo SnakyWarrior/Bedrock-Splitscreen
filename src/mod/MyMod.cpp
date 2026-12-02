@@ -931,7 +931,11 @@ static long addAsyncDetour(int options, void* block) {
         auto start = reinterpret_cast<long (*)(int, void*)>(gAddAsync);
         if (call <= 3) {
             note("account: XUserAddAsync(options {}) call {}: signed out until the own account signs in", options, call);
-            return long(kCancelled);
+            {
+                std::lock_guard lock(own::gCancelLock);
+                own::gCancel.insert(reinterpret_cast<uint64_t>(block));
+            }
+            return start(1, block); // the request completes normally; addResult then answers "cancelled"
         }
         note("account: XUserAddAsync(options {}) call {}: the Sign in button: opening the sign-in window", options, call);
         own::login([block, start](bool ok) {
