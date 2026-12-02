@@ -1186,7 +1186,7 @@ static std::string relyingParty(std::string_view url) {
 
 static void findOwnLocalId();
 static void announceChange();
-static std::atomic<bool> gLoginOk;
+static std::atomic<bool> gLoginOk{false};
 // The sign-in worked: keeps the account and shows which one it is.
 static bool finishLogin(std::string const& refresh) {
     {
@@ -1376,7 +1376,6 @@ static void deviceLogin() {
 }
 
 // Signs the account in: a Microsoft sign-in window of the game (or, without WebView2, a code at microsoft.com/link).
-static std::atomic<bool> gLoginOk{false};
 static void login(std::function<void(bool)> done) {
     static std::atomic<bool> running{false};
     if (running.exchange(true)) return;
