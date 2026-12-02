@@ -1200,7 +1200,7 @@ template <class Interface, class... Args> struct Handler : Interface {
     }
     HRESULT STDMETHODCALLTYPE Invoke(Args... args) override { return fn(args...); }
 };
-template <class Interface, class... Args> static Interface* handler(std::function<HRESULT(Args...)> fn) { return new Handler<Interface, Args...>(std::move(fn)); }
+template <class Interface, class... Args, class F> static Interface* handler(F fn) { return new Handler<Interface, Args...>(std::function<HRESULT(Args...)>(std::move(fn))); }
 
 static std::wstring gWebCode;
 static HWND         gWebWindow = nullptr;
