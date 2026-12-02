@@ -342,6 +342,7 @@ static void popIfTop(Stack const& stack, std::string_view name) {
 static void dumpPlayers(IMinecraftGame& game);
 static void spanMonitors(bool on);
 static void accountTest();
+static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
 static std::atomic_bool gViewportFromTop = true;
 
 static void runTrigger(std::string const& cmd, int arg) {
@@ -2182,7 +2183,13 @@ static void signInController(SubClientId owner, int controller) {
             tUserForDevice = user;
             gDeviceCallback(gLastConnect.token, gLastConnect.context, device, gLastConnect.time, 1, 0);
             tUserForDevice = nullptr;
-            ll::thread::ClientThreadExecutor::getDefault().executeAfter(reveal, std::chrono::milliseconds(800));
+            // The game reads a local player's identity only once, when it is created: the stand-in already has the old
+            // identity baked in, so it leaves and rejoins (as on a real Xbox, signing in happens before the player
+            // appears), now picking up the just-connected real account.
+            ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+                [owner, controller] { rejoinAs(owner, controller, int(owner)); },
+                std::chrono::milliseconds(800)
+            );
         });
     });
 }
@@ -2450,7 +2457,7 @@ static void joinAs(IMinecraftGame& game, int controllerId, int sub) {
 }
 
 // Player `leaving` leaves, then its controller joins again as saved player `sub`.
-static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0) {
+static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries) {
     auto client = ll::service::getClientInstance();
     if (!client) return;
     auto& game    = client->getMinecraftGame();
