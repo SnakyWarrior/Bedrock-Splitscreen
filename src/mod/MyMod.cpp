@@ -1221,7 +1221,7 @@ static ll::memory::FuncPtr gGetLocalId = nullptr;
 static uint64_t            gOwnLocalId = 0;
 static void findOwnLocalId() {
     std::filesystem::path cache;
-    for (auto dir = MyMod::getInstance().getSelf().getModDir().lexically_normal(); dir.has_parent_path() && dir != dir.root_path(); dir = dir.parent_path()) {
+    for (auto dir = std::filesystem::absolute(MyMod::getInstance().getSelf().getModDir()).lexically_normal(); dir.has_parent_path() && dir != dir.root_path(); dir = dir.parent_path()) {
         if (std::filesystem::exists(dir / "Cache" / "gamertags.json")) {
             cache = dir / "Cache" / "gamertags.json";
             break;
@@ -1231,7 +1231,7 @@ static void findOwnLocalId() {
     std::ifstream in(cache);
     std::string   text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto          at = text.find("\"" + gGamertag + "\"");
-    if (at == std::string::npos) return;
+    if (at == std::string::npos) return note("account: the launcher cache {} does not know {}", cache.string(), gGamertag);
     auto open = text.rfind('"', text.rfind('"', text.rfind(':', at)  - 1) - 1); // the opening quote of the key
     gOwnLocalId = std::strtoull(text.c_str() + open + 1, nullptr, 10);
     note("account: the launcher knows {} as local id {}", gGamertag, gOwnLocalId);
