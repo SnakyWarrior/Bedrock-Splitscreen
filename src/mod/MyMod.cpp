@@ -972,6 +972,31 @@ static void signIn(std::function<void(void*)> done) {
     }).detach();
 }
 
+// The Account page of the settings skips its "Sign out of your Microsoft account" row on Windows: a virtual call on the
+// game object (slot 0x2b0) answers false and the code jumps over the row. The jump is removed so the row is shown:
+//   mov rax,[r13]; mov rax,[rax+0x2b0]; mov rcx,r13; call [..]; nop; mov rsi,[rbp+0x380]; test al,al; jz skip
+static void showSignOutRow() {
+    static constexpr int16_t pat[] = {0x49, 0x8B, 0x45, 0x00, 0x48, 0x8B, 0x80, 0xB0, 0x02, 0x00, 0x00, 0x4C, 0x89, 0xE9, 0xFF, 0x15,
+                                      -1,   -1,   -1,   -1,   0x90, 0x48, 0x8B, 0xB5, -1,   -1,   0x00, 0x00, 0x84, 0xC0, 0x0F, 0x84};
+    constexpr size_t n = sizeof(pat) / sizeof(pat[0]);
+    auto [text, end]   = imageSection(".text");
+    auto* code         = reinterpret_cast<uint8_t*>(text);
+    uint8_t* found     = nullptr;
+    int      hits      = 0;
+    for (size_t i = 0; text && i + n + 4 <= size_t(end - text); ++i) {
+        size_t k = 0;
+        while (k < n && (pat[k] < 0 || code[i + k] == pat[k])) ++k;
+        if (k == n) found = code + i + n - 2, ++hits;
+    }
+    if (hits != 1) return note("account: the sign-out row's condition was not found ({} matches)", hits);
+    DWORD old;
+    if (!VirtualProtect(found, 6, PAGE_EXECUTE_READWRITE, &old)) return note("account: could not patch the sign-out row");
+    static constexpr uint8_t nop6[6] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
+    std::memcpy(found, nop6, 6);
+    VirtualProtect(found, 6, old, &old);
+    note("account: Settings > Account shows the sign-out row (patched rva {:X})", reinterpret_cast<uintptr_t>(found) - gameBase());
+}
+
 static void install() {
     auto file = MyMod::getInstance().getSelf().getModDir() / "config.json";
     if (!std::filesystem::exists(file)) {
@@ -979,6 +1004,7 @@ static void install() {
         std::filesystem::create_directories(file.parent_path(), ignored);
         std::ofstream(file) << "{\n  \"askAccount\": false\n}\n";
     }
+    showSignOutRow();
     gAsk    = configFlag("askAccount");
     auto fn = findAddAsync();
     if (!fn) return note("account: the game's XUserAddAsync was not found: no account picker");
