@@ -1208,6 +1208,13 @@ using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
 static ll::memory::FuncPtr gGetId = nullptr;
 // XUserGetId(user, uint64_t* xuid)
 static std::atomic<uint64_t> gRealXuid{0};
+static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    auto hr = reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
+    if (!gActive || !b || int32_t(hr) < 0) return hr;
+    if (auto real = *reinterpret_cast<uint64_t*>(b); real != gXuid) gRealXuid = real;
+    *reinterpret_cast<uint64_t*>(b) = gXuid;
+    return hr;
+}
 // XUserGetLocalId(user, uint64_t* id): LeviLauncher names the signed-in player in the menu from this id (its cache
 // Cache/gamertags.json lists id -> gamertag), so the id the cache knows for the own gamertag is given.
 static ll::memory::FuncPtr gGetLocalId = nullptr;
