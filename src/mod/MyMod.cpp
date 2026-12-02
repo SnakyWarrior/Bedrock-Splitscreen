@@ -1008,8 +1008,8 @@ static void showSignOutRow() {
 // The Game Runtime's sign-in is shared by the whole PC (the Xbox app's account), so every instance would have the same
 // account. With "ownAccount" in config.json the game gets a stand-in user instead: its Xbox id comes from the account that
 // was signed in with a code at microsoft.com/link (saved in account.json next to the mod), and the Xbox tokens the game
-// asks for (PlayFab, Realms, Xbox Live...) are made from that account. The real user is still created (the game's own
-// asynchronous calls need one) but everything the game learns about the user is the stand-in's.
+// asks for (PlayFab, Realms, Xbox Live...) are made from that account. The game's user handle stays the real one (the
+// Xbox services library uses it inside the runtime) but the Xbox id and the tokens it gets are the own account's.
 namespace own {
 static constexpr char const* kClient = "00000000441cc96b"; // the public client id of Minecraft's sign-in (as launchers use)
 static std::mutex            gLock;
@@ -1022,8 +1022,6 @@ struct Cached {
 };
 static std::map<std::string, Cached> gXsts;
 static std::atomic<bool>             gActive{false};
-static void*                         gFake = nullptr;
-static std::atomic<void*>            gReal{nullptr};
 
 static int64_t nowSeconds() { return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count(); }
 
@@ -1207,37 +1205,12 @@ static void login() {
 
 // ---- the hooks ----
 using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
-static bool isFake(uint64_t user) { return gActive && user && user == reinterpret_cast<uint64_t>(gFake); }
-static uint64_t real(uint64_t user) { return isFake(user) ? reinterpret_cast<uint64_t>(gReal.load()) : user; }
-
-// Functions that only need the real user to answer: the stand-in is swapped for it.
-template <size_t N> struct Swap {
-    static inline ll::memory::FuncPtr orig = nullptr;
-    static uint64_t detour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return reinterpret_cast<Fn4>(orig)(real(a), b, c, d); }
-};
-static ll::memory::FuncPtr gDup = nullptr, gClose = nullptr, gCompare = nullptr, gGetId = nullptr, gAddResult = nullptr;
-static uint64_t dupDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    if (!isFake(a)) return reinterpret_cast<Fn4>(gDup)(a, b, c, d);
-    if (b) *reinterpret_cast<void**>(b) = gFake;
-    return 0;
-}
-static uint64_t closeDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return isFake(a) ? 0 : reinterpret_cast<Fn4>(gClose)(a, b, c, d); }
-static uint64_t compareDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) { return reinterpret_cast<Fn4>(gCompare)(real(a), real(b), c, d); }
+static ll::memory::FuncPtr gGetId = nullptr;
+// XUserGetId(user, uint64_t* xuid)
 static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
-    if (!isFake(a) || !b) return reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
+    if (!gActive || !b) return reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
     *reinterpret_cast<uint64_t*>(b) = gXuid;
     return 0;
-}
-// XUserAddResult(block, XUserHandle*): the game gets the stand-in instead of the real user.
-static uint64_t addResultDetour(uint64_t block, uint64_t out, uint64_t c, uint64_t d) {
-    auto hr = reinterpret_cast<Fn4>(gAddResult)(block, out, c, d);
-    if (gActive && int32_t(hr) >= 0 && out && *reinterpret_cast<void**>(out)) {
-        gReal                              = *reinterpret_cast<void**>(out);
-        if (!gFake) gFake = std::calloc(1, 64);
-        *reinterpret_cast<void**>(out) = gFake;
-        note("account: the game gets the user {} ({})", gGamertag, gXuid);
-    }
-    return hr;
 }
 
 // XUserGetTokenAndSignatureAsync / ...ResultSize / ...Result: the async operation runs for the real user (it gives the
@@ -1250,10 +1223,9 @@ static std::map<void*, std::string>          gPending; // block -> the url
 static std::map<void*, std::string>          gReady;   // block -> the header
 static long tokenDetour(void* user, int options, char const* method, char const* url, size_t headers, void const* headerList, size_t bodySize,
                         void const* body, void* block) {
-    if (isFake(reinterpret_cast<uint64_t>(user)) && url && block) {
+    if (gActive && url && block) {
         std::lock_guard lock(gPendingLock);
         gPending[block] = url;
-        user            = gReal;
     }
     return gTokenOrig(user, options, method, url, headers, headerList, bodySize, body, block);
 }
@@ -1315,19 +1287,10 @@ static void install() {
         login();
         return;
     }
-    bool ok = hookFn(findWrapper(kUserGuid, 0x40), &addResultDetour, &gAddResult) && hookFn(findWrapper(kUserGuid, 0x20), &closeDetour, &gClose)
-              && hookFn(findWrapper(kUserGuid, 0x28), &compareDetour, &gCompare) && hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId)
+    bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
               && hookFn(findWrapper(kUserGuid, 0xC0), &sizeDetour, &gSizeOrig) && hookFn(findWrapper(kUserGuid, 0xC8), &resultDetour, &gResultOrig);
-    auto dups = findWrappers(kUserGuid, 0x18); // the first is XUserDuplicateHandle
-    ok        = ok && !dups.empty() && hookFn(dups[0], &dupDetour, &gDup);
-    // the rest answer for the real user
-    static constexpr uint16_t swapSlots[] = {0x48, 0x60, 0x68, 0x98, 0xA0};
-    [&]<size_t... I>(std::index_sequence<I...>) {
-        ((ok = ok && hookFn(findWrapper(kUserGuid, swapSlots[I]), &Swap<I>::detour, &Swap<I>::orig)), ...);
-    }(std::make_index_sequence<std::size(swapSlots)>{});
-    if (dups.size() > 1) hookFn(dups[1], &Swap<5>::detour, &Swap<5>::orig);
-    note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this user" : "ERROR: some of the game's user functions were not found");
+    note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this id and its tokens" : "ERROR: some of the game's user functions were not found");
     if (!ok) gActive = false;
 }
 } // namespace own
