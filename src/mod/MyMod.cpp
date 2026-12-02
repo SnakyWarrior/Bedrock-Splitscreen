@@ -1041,8 +1041,33 @@ template <size_t... I> static void traceUserFns(std::index_sequence<I...>, uint1
     (one(std::integral_constant<size_t, I>{}), ...);
 }
 static void traceUser() {
-    static constexpr uint16_t slots[] = {0x18, 0x20, 0x28, 0x48, 0x58, 0x60, 0x68, 0x98, 0xA0, 0xC0, 0xC8, 0x108, 0x110};
+    static constexpr uint16_t slots[] = {0x18, 0x20, 0x28, 0x48, 0x58, 0x60, 0x68, 0x98, 0xA0, 0xC0, 0x108, 0x110};
     traceUserFns(std::make_index_sequence<std::size(slots)>{}, slots);
+}
+
+// Research: the data XUserGetTokenAndSignatureResult(block, bufferSize, buffer, XUserGetTokenAndSignatureData**, size_t* used)
+// writes: logs its words and the first characters of what they point to (no token is logged).
+using ResultFn = long (*)(void*, size_t, void*, void**, size_t*);
+static ResultFn gResultOrig = nullptr;
+static long resultDetour(void* block, size_t size, void* buffer, void** data, size_t* used) {
+    long hr = gResultOrig(block, size, buffer, data, used);
+    static std::atomic<int> count{0};
+    if (++count <= 4 && hr >= 0 && data && *data) {
+        auto* q = reinterpret_cast<uint64_t const*>(*data);
+        auto  b = reinterpret_cast<uintptr_t>(buffer);
+        std::string text = fmt::format("size {} buffer {:X} data {:X} used {}:", size, b, reinterpret_cast<uintptr_t>(*data), used ? *used : 0);
+        for (int i = 0; i < 6; ++i) {
+            text += fmt::format(" [{}]={:X}", i, q[i]);
+            if (q[i] >= b && q[i] < b + size) {
+                auto* c = reinterpret_cast<char const*>(q[i]);
+                text += " \"";
+                for (int k = 0; k < 12 && c[k]; ++k) text += (c[k] >= 32 && c[k] < 127) ? c[k] : '.';
+                text += "\"";
+            }
+        }
+        note("account: token result: {}", text);
+    }
+    return hr;
 }
 
 // Research: XUserGetTokenAndSignatureAsync(user, options, method, url, headerCount, headers, bodySize, body, block) is
@@ -1067,6 +1092,9 @@ static void install() {
     }
     showSignOutRow();
     traceUser();
+    if (auto result = findWrapper(kUserGuid, 0xC8))
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(result), reinterpret_cast<ll::memory::FuncPtr>(&resultDetour),
+                         reinterpret_cast<ll::memory::FuncPtr*>(&gResultOrig), ll::memory::HookPriority::Normal);
     if (auto token = findWrapper(kUserGuid, 0xB8))
         ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(token), reinterpret_cast<ll::memory::FuncPtr>(&tokenDetour),
                          reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig), ll::memory::HookPriority::Normal);
