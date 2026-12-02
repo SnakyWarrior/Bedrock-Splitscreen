@@ -11,6 +11,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -1409,23 +1410,108 @@ static void login(std::function<void(bool)> done) {
     }).detach();
 }
 
+// A lighter sign-in, through the mod's own browser window, for ANOTHER split-screen player's own account (see
+// signInController, outside this namespace): nothing here is kept or shared with the main account above. `done` gets
+// the account's xuid, gamertag and XBL user token (empty gamertag on failure or cancel).
+static void signInForSlot(std::function<void(uint64_t xuid, std::string gamertag, std::string userToken)> done) {
+    std::thread([done = std::move(done)] {
+        bool        available = false;
+        auto        code      = webCode(available);
+        uint64_t    xuid      = 0;
+        std::string gamertag, userToken;
+        if (!available) note("account: WebView2 is not installed: can't show a sign-in window for this player");
+        else if (code.empty()) note("account: the sign-in window was closed without signing in");
+        else {
+            auto [status, body] = post(L"login.live.com", L"/oauth20_token.srf",
+                                       fmt::format("client_id={}&grant_type=authorization_code&code={}&redirect_uri={}&scope={}", kClient,
+                                                   urlEncode(code), urlEncode("https://login.live.com/oauth20_desktop.srf"),
+                                                   urlEncode("service::user.auth.xboxlive.com::MBI_SSL")),
+                                       false);
+            auto access = jstr(body, "access_token");
+            if (status != 200 || access.empty()) note("account: the sign-in code was refused (HTTP {})", status);
+            else {
+                std::tie(status, body) = post(L"user.auth.xboxlive.com", L"/user/authenticate",
+                                              fmt::format("{{\"Properties\":{{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\","
+                                                          "\"RpsTicket\":\"t={}\"}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}}",
+                                                          access),
+                                              true);
+                userToken = status == 200 ? jstr(body, "Token") : std::string{};
+                if (userToken.empty()) note("account: the Xbox Live user token failed (HTTP {})", status);
+                else {
+                    std::tie(status, body) = post(L"xsts.auth.xboxlive.com", L"/xsts/authorize",
+                                                  fmt::format("{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},"
+                                                              "\"RelyingParty\":\"http://xboxlive.com\",\"TokenType\":\"JWT\"}}",
+                                                              userToken),
+                                                  true);
+                    if (status == 200) {
+                        gamertag  = jstr(body, "gtg");
+                        auto xid  = jstr(body, "xid");
+                        xuid      = xid.empty() ? 0 : std::strtoull(xid.c_str(), nullptr, 10);
+                    }
+                    if (gamertag.empty()) note("account: the Xbox gamertag lookup failed (HTTP {})", status);
+                }
+            }
+        }
+        if (done) done(xuid, gamertag, userToken);
+    }).detach();
+}
+
 // ---- the hooks ----
 using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
-// A real second (or third, fourth) local Xbox user, genuinely signed in via the Windows account picker for a specific
-// split-screen controller (see signInController() below): untouched by every hook below, since it is a real GDK
-// handle with its own real identity, tokens and stats already.
-static std::mutex       gSecondaryLock;
-static std::set<void*>  gSecondaryUsers;
-static bool             isSecondary(uint64_t handle) {
-    std::lock_guard lock(gSecondaryLock);
-    return gSecondaryUsers.contains(reinterpret_cast<void*>(handle));
+// A second, third or fourth split-screen player's own Microsoft account, signed in through the mod's own browser
+// window like the main account (see signInController() below) - never the Windows account picker, never the Xbox
+// app. Its handle is not a real GDK one (GDK only ever hands out one on PC): it is a small distinct stand-in, known
+// only to this mod, and every hook below answers its identity and tokens from here directly, never passing it to the
+// real implementation (which would not recognise it).
+struct SlotAccount {
+    uint64_t                                                    xuid = 0;
+    std::string                                                 gamertag;
+    std::string                                                 userToken; // XBL user token: mints an XSTS token per relying party
+    std::mutex                                                  xstsLock;
+    std::map<std::string, std::pair<std::string, int64_t>>      xsts; // relyingParty -> {"XBL3.0 x=..." header, fetched at}
+};
+static std::mutex                            gSlotLock;
+static std::map<void*, std::shared_ptr<SlotAccount>> gSlots;
+static bool                                  gSlotSafetyReady = false; // every other XUser function is safely covered
+static std::atomic<uint64_t>                 gNextSlotHandle{0x5317000000000001ull}; // never a real pointer value in practice
+static std::shared_ptr<SlotAccount> slotFor(uint64_t handle) {
+    std::lock_guard lock(gSlotLock);
+    auto             it = gSlots.find(reinterpret_cast<void*>(handle));
+    return it == gSlots.end() ? nullptr : it->second;
+}
+// The token for a slot account at a relying party (its own XSTS, from its own XBL user token): never the primary
+// account's. Reuses the same HTTP helpers (post/jstr) as the primary account's xsts() below.
+static std::string slotXsts(std::shared_ptr<SlotAccount> const& slot, std::string const& relyingParty) {
+    {
+        std::lock_guard lock(slot->xstsLock);
+        if (auto it = slot->xsts.find(relyingParty); it != slot->xsts.end() && nowSeconds() - it->second.second < 4 * 3600) return it->second.first;
+    }
+    if (slot->userToken.empty()) return {};
+    auto [status, body] = post(L"xsts.auth.xboxlive.com", L"/xsts/authorize",
+                               fmt::format("{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},\"RelyingParty\":\"{}\",\"TokenType\":\"JWT\"}}",
+                                           slot->userToken, relyingParty),
+                               true);
+    auto token = jstr(body, "Token"), hash = jstr(body, "uhs");
+    if (status != 200 || token.empty() || hash.empty())
+        return note("account: the Xbox token for a slot account ({}) failed (HTTP {})", relyingParty, status), std::string{};
+    auto header = "XBL3.0 x=" + hash + ";" + token;
+    std::lock_guard lock(slot->xstsLock);
+    slot->xsts[relyingParty] = {header, nowSeconds()};
+    return header;
 }
 static ll::memory::FuncPtr gGetId = nullptr;
 // XUserGetId(user, uint64_t* xuid)
 static std::atomic<uint64_t> gRealXuid{0};
+static std::atomic<void*>    gRealHandle{nullptr}; // the real (non-slot) handle last seen: stands in for a slot account
+                                                    // in calls that need a genuine handle to complete safely (tokens)
 static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
+    if (auto slot = slotFor(a)) {
+        if (b) *reinterpret_cast<uint64_t*>(b) = slot->xuid;
+        return 0;
+    }
     auto hr = reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
-    if (!b || int32_t(hr) < 0 || isSecondary(a)) return hr;
+    if (!b || int32_t(hr) < 0) return hr;
+    gRealHandle = reinterpret_cast<void*>(a);
     if (auto real = *reinterpret_cast<uint64_t*>(b); real != gXuid) gRealXuid = real;
     if (gActive) *reinterpret_cast<uint64_t*>(b) = gXuid;
     return hr;
@@ -1433,10 +1519,18 @@ static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
 static ll::memory::FuncPtr gGetTag = nullptr;
 // XUserGetGamertag(user, kind, bufferSize, buffer, size_t* used): the own gamertag for every kind
 static uint64_t gamertagDetour(uint64_t user, uint64_t kind, uint64_t size, uint64_t buffer, uint64_t used) {
+    if (auto slot = slotFor(user)) {
+        if (!buffer || size < 2 || size > 4096) return static_cast<uint64_t>(-1);
+        auto length = std::min<size_t>(slot->gamertag.size(), size_t(size) - 1);
+        std::memcpy(reinterpret_cast<char*>(buffer), slot->gamertag.data(), length);
+        reinterpret_cast<char*>(buffer)[length] = 0;
+        if (used) *reinterpret_cast<size_t*>(used) = length + 1;
+        return 0;
+    }
     auto hr = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(gGetTag)(user, kind, size, buffer, used);
     static std::atomic<int> seen{0};
     if (++seen <= 6) note("account: gamertag call: kind {} size {} -> 0x{:X}", kind, size, uint32_t(hr));
-    if (!gActive || int32_t(hr) < 0 || !buffer || size < 2 || size > 4096 || kind > 3 || gGamertag.empty() || isSecondary(user)) return hr;
+    if (!gActive || int32_t(hr) < 0 || !buffer || size < 2 || size > 4096 || kind > 3 || gGamertag.empty()) return hr;
     auto length = std::min<size_t>(gGamertag.size(), size_t(size) - 1);
     std::memcpy(reinterpret_cast<char*>(buffer), gGamertag.data(), length);
     reinterpret_cast<char*>(buffer)[length] = 0;
@@ -1466,8 +1560,12 @@ static void findOwnLocalId() {
 }
 static std::atomic<uint64_t> gRealLocalId{0};
 static uint64_t localIdDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
+    if (auto slot = slotFor(user)) { // not meaningful for a slot account: answer with its xuid, never the real function
+        if (out) *reinterpret_cast<uint64_t*>(out) = slot->xuid;
+        return 0;
+    }
     auto hr = reinterpret_cast<Fn4>(gGetLocalId)(user, out, c, d);
-    if (out && int32_t(hr) >= 0 && !isSecondary(user)) {
+    if (out && int32_t(hr) >= 0) {
         if (*reinterpret_cast<uint64_t*>(out) != gOwnLocalId) gRealLocalId = *reinterpret_cast<uint64_t*>(out);
         if (gActive && gOwnLocalId) *reinterpret_cast<uint64_t*>(out) = gOwnLocalId;
     }
@@ -1619,25 +1717,38 @@ static uint64_t            setUrlDetour(uint64_t call, uint64_t method, uint64_t
 using TokenFn = long (*)(void*, int, char const*, char const*, size_t, void const*, size_t, void const*, void*);
 static TokenFn                               gTokenOrig = nullptr;
 static ll::memory::FuncPtr                   gSizeOrig = nullptr, gResultOrig = nullptr;
-static std::mutex                            gPendingLock;
-static std::map<void*, std::string>          gPending; // block -> the url
-static std::map<void*, std::string>          gReady;   // block -> the header
+static std::mutex                                                     gPendingLock;
+static std::map<void*, std::pair<std::string, std::shared_ptr<SlotAccount>>> gPending; // block -> {url, slot (null = primary)}
+static std::map<void*, std::string>                                   gReady;   // block -> the header
 static long tokenDetour(void* user, int options, char const* method, char const* url, size_t headers, void const* headerList, size_t bodySize,
                         void const* body, void* block) {
-    if (gActive && url && block && !isSecondary(reinterpret_cast<uint64_t>(user))) {
+    if (auto slot = slotFor(reinterpret_cast<uint64_t>(user))) {
+        auto real = gRealHandle.load();
+        if (!real) return static_cast<long>(0x80004005); // E_FAIL: no real handle yet to safely carry the async call
+        if (url && block) {
+            std::lock_guard lock(gPendingLock);
+            gPending[block] = {url, slot};
+        }
+        return gTokenOrig(real, options, method, url, headers, headerList, bodySize, body, block);
+    }
+    if (gActive && url && block) {
         std::lock_guard lock(gPendingLock);
-        gPending[block] = url;
+        gPending[block] = {url, nullptr};
     }
     return gTokenOrig(user, options, method, url, headers, headerList, bodySize, body, block);
 }
 static uint64_t sizeDetour(uint64_t block, uint64_t size, uint64_t c, uint64_t d) {
-    std::string url;
+    std::string                  url;
+    std::shared_ptr<SlotAccount> slot;
     {
         std::lock_guard lock(gPendingLock);
-        if (auto it = gPending.find(reinterpret_cast<void*>(block)); it != gPending.end()) url = it->second;
+        if (auto it = gPending.find(reinterpret_cast<void*>(block)); it != gPending.end()) {
+            url  = it->second.first;
+            slot = it->second.second;
+        }
     }
     if (!url.empty() && size) {
-        auto header = xsts(relyingParty(url));
+        auto header = slot ? slotXsts(slot, relyingParty(url)) : xsts(relyingParty(url));
         if (!header.empty()) {
             std::lock_guard lock(gPendingLock);
             gPending.erase(reinterpret_cast<void*>(block));
@@ -1675,6 +1786,47 @@ static uint64_t resultDetour(uint64_t block, uint64_t size, uint64_t buffer, uin
     return 0;
 }
 
+// The rest of the XUser functions the game might call on a slot account's handle: never pass it to the real
+// implementation (it is not a real handle), answer safely instead.
+static ll::memory::FuncPtr gDupOrig = nullptr, gCloseOrig = nullptr, gCompareOrig = nullptr, gGuestOrig = nullptr, gStateOrig = nullptr;
+// XUserDuplicateHandle(user, XUserHandle* out)
+static uint64_t dupDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
+    if (slotFor(user)) {
+        if (out) *reinterpret_cast<uint64_t*>(out) = user;
+        return 0;
+    }
+    return reinterpret_cast<Fn4>(gDupOrig)(user, out, c, d);
+}
+// XUserCloseHandle(user): a slot handle is never closed (it is kept for the whole session)
+static uint64_t closeDetour(uint64_t user, uint64_t b, uint64_t c, uint64_t d) {
+    return slotFor(user) ? 0 : reinterpret_cast<Fn4>(gCloseOrig)(user, b, c, d);
+}
+// XUserCompare(user1, user2, int* result): a slot handle compares equal only to itself
+static uint64_t compareDetour(uint64_t a, uint64_t b, uint64_t out, uint64_t d) {
+    auto slotA = slotFor(a), slotB = slotFor(b);
+    if ((slotA || slotB) && out) {
+        *reinterpret_cast<int*>(out) = a == b ? 0 : 1;
+        return 0;
+    }
+    return reinterpret_cast<Fn4>(gCompareOrig)(a, b, out, d);
+}
+// XUserGetIsGuest(user, bool* out): a slot account is a real, signed-in Microsoft account, never a guest
+static uint64_t guestDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
+    if (slotFor(user)) {
+        if (out) *reinterpret_cast<uint8_t*>(out) = 0;
+        return 0;
+    }
+    return reinterpret_cast<Fn4>(gGuestOrig)(user, out, c, d);
+}
+// XUserGetState(user, int* out): 0 is XUserState::SignedIn
+static uint64_t stateDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
+    if (slotFor(user)) {
+        if (out) *reinterpret_cast<int*>(out) = 0;
+        return 0;
+    }
+    return reinterpret_cast<Fn4>(gStateOrig)(user, out, c, d);
+}
+
 template <class F> static bool hookFn(uintptr_t at, F detour, ll::memory::FuncPtr* orig) {
     return at && ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(at), reinterpret_cast<ll::memory::FuncPtr>(detour), orig, ll::memory::HookPriority::Normal) == 0;
 }
@@ -1688,7 +1840,15 @@ static void install() {
     findOwnLocalId();
     hookFn(findWrapper(kUserGuid, 0x108), &registerDetour, &gRegisterOrig);
     hookFn(findWrapper(kUserGuid, 0x40), &addResultDetour, &gAddResultOrig);
-    if (auto tags = findWrappers(kUserGuid, 0x18); tags.size() > 1) hookFn(tags[1], &gamertagDetour, &gGetTag);
+    auto tags = findWrappers(kUserGuid, 0x18);
+    if (tags.size() > 1) hookFn(tags[1], &gamertagDetour, &gGetTag);
+    // "Login with Xbox" for another split-screen player uses a slot account (a handle this mod invents, never a real
+    // one): safe only once every other function the game might call on it is covered, so it never reaches the real
+    // implementation with a handle it does not recognise.
+    gSlotSafetyReady = !tags.empty() && hookFn(tags[0], &dupDetour, &gDupOrig) && hookFn(findWrapper(kUserGuid, 0x20), &closeDetour, &gCloseOrig)
+                       && hookFn(findWrapper(kUserGuid, 0x28), &compareDetour, &gCompareOrig)
+                       && hookFn(findWrapper(kUserGuid, 0x60), &guestDetour, &gGuestOrig) && hookFn(findWrapper(kUserGuid, 0x68), &stateDetour, &gStateOrig);
+    if (!gSlotSafetyReady) note("account: a split-screen player's own account is not available: some of the game's user functions were not found");
     bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0x48), &localIdDetour, &gGetLocalId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
               && hookFn(findWrapper(kUserGuid, 0xC0), &sizeDetour, &gSizeOrig) && hookFn(findWrapper(kUserGuid, 0xC8), &resultDetour, &gResultOrig);
@@ -2145,23 +2305,24 @@ static Player* serverPlayer(SubClientId sub) {
     return found;
 }
 
-// "Login with Xbox" in the player picker: the controller's own real Xbox account, the same way an extra controller
-// signs in on an actual Xbox (XUserAddAsync(options=0), the Windows account picker) rather than the Xbox app's single
-// default user. It is a genuine, separate GDK user, so its real gamertag, stats and Realms/friends access are its own
-// without any faking on our part; the hooks above (id/gamertag/localId/token) leave it alone (see isSecondary).
+// "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
+// window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
+// its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
+// (see account::own::SlotAccount): every XUser function the game might call on it is covered there.
 static void signInController(SubClientId owner, int controller) {
-    account::signIn([owner, controller](void* user) {
-        ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, user] {
+    if (!account::own::gSlotSafetyReady) return note("account: a split-screen player's own account is not available right now");
+    account::own::signInForSlot([owner, controller](uint64_t xuid, std::string gamertag, std::string userToken) {
+        ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, xuid, gamertag, userToken] {
             auto reveal = [owner] {
                 if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
                 quietFor(std::chrono::seconds(10));
             };
-            if (!user) {
-                note("account: no second account was signed in");
+            if (gamertag.empty()) {
+                note("account: no account was signed in for this player");
                 return reveal();
             }
-            auto handler = controllerHandler();
-            void* device = nullptr;
+            auto  handler = controllerHandler();
+            void* device  = nullptr;
             if (handler && gLastConnect.context) {
                 std::lock_guard lock(*handler->mPlayerInputsLock);
                 auto&           inputs = *handler->mPlayerInputs;
@@ -2175,17 +2336,22 @@ static void signInController(SubClientId owner, int controller) {
                 note("account: controller {} is not connected any more: the sign-in is dropped", controller);
                 return reveal();
             }
+            auto slot          = std::make_shared<account::own::SlotAccount>();
+            slot->xuid         = xuid;
+            slot->gamertag     = gamertag;
+            slot->userToken    = userToken;
+            auto handle        = reinterpret_cast<void*>(account::own::gNextSlotHandle.fetch_add(2));
             {
-                std::lock_guard lock(account::own::gSecondaryLock);
-                account::own::gSecondaryUsers.insert(user);
+                std::lock_guard lock(account::own::gSlotLock);
+                account::own::gSlots[handle] = slot;
             }
-            note("account: controller {} reconnects as the signed-in account", controller);
-            tUserForDevice = user;
+            note("account: controller {} reconnects as {} ({})", controller, gamertag, xuid);
+            tUserForDevice = handle;
             gDeviceCallback(gLastConnect.token, gLastConnect.context, device, gLastConnect.time, 1, 0);
             tUserForDevice = nullptr;
             // The game reads a local player's identity only once, when it is created: the stand-in already has the old
             // identity baked in, so it leaves and rejoins (as on a real Xbox, signing in happens before the player
-            // appears), now picking up the just-connected real account.
+            // appears), now picking up the just-connected account.
             ll::thread::ClientThreadExecutor::getDefault().executeAfter(
                 [owner, controller] { rejoinAs(owner, controller, int(owner)); },
                 std::chrono::milliseconds(800)
