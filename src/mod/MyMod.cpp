@@ -1683,61 +1683,6 @@ static void install() {
 }
 } // namespace own
 
-namespace xtrace { // RESEARCH-TEMP
-static constexpr uintptr_t kWrappers[] = {0xE934D88, 0xE934E14, 0xE934E8C, 0xE934F14, 0xE934F74, 0xE935018, 0xE9350B4, 0xE935158, 0xE9351CC, 0xE935230, 0xE9352A8, 0xE935304, 0xE9353AC, 0xE935424, 0xE9354A4, 0xE935590, 0xE935610, 0xE93566C, 0xE9356E4, 0xE93575C, 0xE9357D4, 0xE93584C, 0xE9358CC, 0xE935944, 0xE9359C8, 0xE935A40, 0xE935AEC, 0xE935B68, 0xE935C14, 0xE935CF4, 0xE935D70, 0xE935E1C, 0xE935EC0, 0xE935F44, 0xE93602C, 0xE9361C0, 0xE936254, 0xE9362C8, 0xE936330, 0xE9363B4, 0xE936428, 0xE93649C, 0xE936510, 0xE936594, 0xE936628, 0xE93669C, 0xE936720, 0xE9367C8, 0xE93686C, 0xE9368F0, 0xE936970, 0xE9369F4, 0xE936A64, 0xE936B08, 0xE936B90, 0xE936C14, 0xE936C74, 0xE936D14, 0xE936D90, 0xE936E0C, 0xE936EAC, 0xE936F38, 0xE936FA8, 0xE937028, 0xE9370A8, 0xE93710C, 0xE93718C, 0xE93720C, 0xE9372B0, 0xE937330, 0xE9373C0, 0xE937464, 0xE9374E4, 0xE937574, 0xE937624, 0xE9376A4, 0xE937734, 0xE9377E4, 0xE937854, 0xE9378D4, 0xE937954, 0xE937A04};
-static ll::memory::FuncPtr gOrigin[std::size(kWrappers)];
-static std::atomic<int>    gCalls[std::size(kWrappers)];
-static std::atomic<int>    gTotal;
-
-static void log(int index, uint64_t a1, uint64_t a2) {
-    int count = ++gCalls[index];
-    if (count > 6 || ++gTotal > 800) return;
-    note("xtrace: wrapper #{} (rva {:X}) call {}: a1={:X} a2={:X} thread {}", index, kWrappers[index], count, a1, a2,
-         GetCurrentThreadId());
-}
-
-static uint8_t* gStubs = nullptr;
-static size_t   gStubUsed = 0;
-
-static void* makeStub(int index) {
-    if (!gStubs) gStubs = static_cast<uint8_t*>(VirtualAlloc(nullptr, 1 << 16, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-    uint8_t* at = gStubs + gStubUsed;
-    std::vector<uint8_t> b;
-    auto put = [&](std::initializer_list<uint8_t> bytes) { b.insert(b.end(), bytes); };
-    auto put32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) b.push_back(uint8_t(v >> (8 * i))); };
-    auto put64 = [&](uint64_t v) { for (int i = 0; i < 8; ++i) b.push_back(uint8_t(v >> (8 * i))); };
-    put({0x51, 0x52, 0x41, 0x50, 0x41, 0x51});       // push rcx, rdx, r8, r9
-    put({0x48, 0x83, 0xEC, 0x28});                   // sub rsp, 0x28
-    put({0x4C, 0x8B, 0xC2});                         // mov r8, rdx
-    put({0x48, 0x8B, 0xD1});                         // mov rdx, rcx
-    put({0xB9});    put32(uint32_t(index));          // mov ecx, index
-    put({0x48, 0xB8}); put64(reinterpret_cast<uint64_t>(&log)); // mov rax, log
-    put({0xFF, 0xD0});                               // call rax
-    put({0x48, 0x83, 0xC4, 0x28});                   // add rsp, 0x28
-    put({0x41, 0x59, 0x41, 0x58, 0x5A, 0x59});       // pop r9, r8, rdx, rcx
-    put({0x49, 0xBB}); put64(reinterpret_cast<uint64_t>(&gOrigin[index])); // mov r11, &origin
-    put({0x41, 0xFF, 0x23});                         // jmp [r11]
-    std::memcpy(at, b.data(), b.size());
-    gStubUsed += (b.size() + 15) & ~size_t(15);
-    return at;
-}
-
-static bool skip(uintptr_t rva) {
-    static constexpr uintptr_t hooked[] = {0xE9356E4, 0xE93575C, 0xE9358CC, 0xE9357D4, 0xE935C14, 0xE935CF4, 0xE935D70, 0xE935E1C, 0xE935A40};
-    for (auto h : hooked) if (h == rva) return true;
-    return false;
-}
-static void install() {
-    int hooked = 0;
-    for (size_t i = 0; i < std::size(kWrappers); ++i) {
-        if (skip(kWrappers[i])) continue;
-        auto target = reinterpret_cast<ll::memory::FuncPtr>(gameBase() + kWrappers[i]);
-        if (ll::memory::hook(target, reinterpret_cast<ll::memory::FuncPtr>(makeStub(int(i))), &gOrigin[i], ll::memory::HookPriority::Normal) == 0) ++hooked;
-    }
-    note("xtrace: {} wrappers hooked", hooked);
-}
-} // namespace xtrace
-
 static void install() {
     auto file = MyMod::getInstance().getSelf().getModDir() / "config.json";
     if (!std::filesystem::exists(file)) {
@@ -1747,7 +1692,6 @@ static void install() {
     }
     showSignOutRow();
     own::install();
-    xtrace::install();
     gAsk    = configFlag("askAccount");
     auto fn = findAddAsync();
     if (!fn) return note("account: the game's XUserAddAsync was not found: no account picker");
