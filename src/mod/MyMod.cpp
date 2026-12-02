@@ -1220,7 +1220,14 @@ static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
 static ll::memory::FuncPtr gGetLocalId = nullptr;
 static uint64_t            gOwnLocalId = 0;
 static void findOwnLocalId() {
-    auto cache = MyMod::getInstance().getSelf().getModDir().parent_path().parent_path().parent_path().parent_path() / "Cache" / "gamertags.json";
+    std::filesystem::path cache;
+    for (auto dir = MyMod::getInstance().getSelf().getModDir().lexically_normal(); dir.has_parent_path() && dir != dir.root_path(); dir = dir.parent_path()) {
+        if (std::filesystem::exists(dir / "Cache" / "gamertags.json")) {
+            cache = dir / "Cache" / "gamertags.json";
+            break;
+        }
+        if (dir == dir.parent_path()) break;
+    }
     std::ifstream in(cache);
     std::string   text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     auto          at = text.find("\"" + gGamertag + "\"");
