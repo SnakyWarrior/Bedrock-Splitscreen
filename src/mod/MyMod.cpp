@@ -45,6 +45,8 @@
 #include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/utils/StacktraceUtils.h"
 #include "mc/client/game/ClientInstance.h"
+#include "mc/certificates/identity/PlayerAuthenticationType.h"
+#include "mc/certificates/identity/RawGameServerToken.h"
 #include "mc/client/game/ClientInstanceArguments.h"
 #include "mc/client/game/IClientInstance.h"
 #include "mc/client/options/IOptionRegistry.h"
@@ -1672,6 +1674,20 @@ static void rewriteBody(void* data, uint32_t size) {
 }
 static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersLength, void* optional, uint32_t optionalLength, uint32_t total, uintptr_t context) {
     rewriteBody(optional, optionalLength);
+    if (optional && optionalLength && optionalLength < 4096) { // research: the session/start body, with long values cut
+        std::string body(static_cast<char const*>(optional), optionalLength);
+        if (body.find("tokenType") != std::string::npos || body.find("\"device\"") != std::string::npos) {
+            std::string shape;
+            bool        inString = false;
+            int         run      = 0;
+            for (char ch : body) {
+                if (ch == '"') inString = !inString, run = 0;
+                else if (inString && ++run > 24) continue;
+                shape += ch;
+            }
+            note("login: request body {}", shape);
+        }
+    }
     return reinterpret_cast<int (*)(void*, wchar_t const*, uint32_t, void*, uint32_t, uint32_t, uintptr_t)>(gWhSend)(request, headers, headersLength, optional, optionalLength, total,
                                                                                                                     context);
 }
@@ -2399,6 +2415,20 @@ static void traceUserManager(IMinecraftGame& game) {
         ll::memory::modify(slot, sizeof(*slot), [&] { *slot = detour; });
         note("users: hooked user manager +0x{:X} (rva {:X})", index * 8, reinterpret_cast<uintptr_t>(*orig) - gameBase());
     }
+}
+
+// Research: how player 1 and a split-screen player enter the world (auth type and game server token), to give a slot
+// account's player its own token later. Only the token's start and length are logged.
+static std::string tokenShape(std::string const& t) { return fmt::format("{} chars, starts '{}'", t.size(), t.substr(0, 14)); }
+LL_TYPE_INSTANCE_HOOK(StartPrimaryHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::_startWorldPrimaryClient, void,
+                      PlayerAuthenticationType authType, RawGameServerToken&& token) {
+    note("login: player 1 enters with auth type {} and token {}", int(authType), tokenShape(token.mValue));
+    origin(authType, std::move(token));
+}
+LL_TYPE_INSTANCE_HOOK(StartSubHook, ll::memory::HookPriority::Normal, ClientInstance, &ClientInstance::_startWorldSubClient, void,
+                      PlayerAuthenticationType authType, RawGameServerToken&& token) {
+    note("login: a split-screen player enters with auth type {} and token {}", int(authType), tokenShape(token.mValue));
+    origin(authType, std::move(token));
 }
 
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
@@ -3168,6 +3198,8 @@ bool MyMod::enable() {
             }
         if (!gTryGetSubId) note("sub id choice not found: picking a saved player will not work");
     }
+    StartPrimaryHook::hook();
+    StartSubHook::hook();
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
