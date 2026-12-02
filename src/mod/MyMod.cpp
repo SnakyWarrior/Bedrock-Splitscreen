@@ -1799,7 +1799,28 @@ static uint64_t resultDetour(uint64_t block, uint64_t size, uint64_t buffer, uin
 
 // The rest of the XUser functions the game might call on a slot account's handle: never pass it to the real
 // implementation (it is not a real handle), answer safely instead.
-static ll::memory::FuncPtr gDupOrig = nullptr, gCloseOrig = nullptr, gCompareOrig = nullptr, gGuestOrig = nullptr, gStateOrig = nullptr;
+static ll::memory::FuncPtr gDupOrig = nullptr, gCloseOrig = nullptr, gCompareOrig = nullptr, gGuestOrig = nullptr, gStateOrig = nullptr,
+                           gAgeOrig = nullptr, gPrivilegeOrig = nullptr;
+// XUserGetAgeGroup(user, XUserAgeGroup* out): 3 is Adult
+static uint64_t ageDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
+    if (auto slot = slotFor(user)) {
+        slotUsed("its age group", slot);
+        if (out) *reinterpret_cast<int*>(out) = 3;
+        return 0;
+    }
+    return reinterpret_cast<Fn4>(gAgeOrig)(user, out, c, d);
+}
+// XUserCheckPrivilege(user, options, privilege, bool* hasPrivilege, XUserPrivilegeDenyReason* reason): a slot account
+// may play multiplayer (the game checks this before a controller with a user can join split screen)
+static uint64_t privilegeDetour(uint64_t user, uint64_t options, uint64_t privilege, uint64_t has, uint64_t reason) {
+    if (auto slot = slotFor(user)) {
+        slotUsed("a privilege", slot);
+        if (has) *reinterpret_cast<uint8_t*>(has) = 1;
+        if (reason) *reinterpret_cast<int*>(reason) = 0;
+        return 0;
+    }
+    return reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(gPrivilegeOrig)(user, options, privilege, has, reason);
+}
 // XUserDuplicateHandle(user, XUserHandle* out)
 static uint64_t dupDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
     if (auto slot = slotFor(user)) {
@@ -1858,7 +1879,8 @@ static void install() {
     // implementation with a handle it does not recognise.
     gSlotSafetyReady = !tags.empty() && hookFn(tags[0], &dupDetour, &gDupOrig) && hookFn(findWrapper(kUserGuid, 0x20), &closeDetour, &gCloseOrig)
                        && hookFn(findWrapper(kUserGuid, 0x28), &compareDetour, &gCompareOrig)
-                       && hookFn(findWrapper(kUserGuid, 0x60), &guestDetour, &gGuestOrig) && hookFn(findWrapper(kUserGuid, 0x68), &stateDetour, &gStateOrig);
+                       && hookFn(findWrapper(kUserGuid, 0x60), &guestDetour, &gGuestOrig) && hookFn(findWrapper(kUserGuid, 0x68), &stateDetour, &gStateOrig)
+                       && hookFn(findWrapper(kUserGuid, 0x98), &ageDetour, &gAgeOrig) && hookFn(findWrapper(kUserGuid, 0xA0), &privilegeDetour, &gPrivilegeOrig);
     if (!gSlotSafetyReady) note("account: a split-screen player's own account is not available: some of the game's user functions were not found");
     bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0x48), &localIdDetour, &gGetLocalId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
