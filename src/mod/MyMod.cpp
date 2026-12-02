@@ -930,11 +930,11 @@ static long addAsyncDetour(int options, void* block) {
     int  call   = ++gAddCalls;
     if (gNeedLogin) {
         auto start = reinterpret_cast<long (*)(int, void*)>(gAddAsync);
-        if (own::gActive) { // the own account is already signed in (e.g. Settings > Account's Sign out/Sign in): never the real picker
-            note("account: XUserAddAsync(options {}) call {}: already signed in with the own account", options, call);
-            return start(1, block);
-        }
-        if (call <= 3) {
+        if (call <= 3) { // the game's own automatic start-up calls, not a button press
+            if (own::gActive) {
+                note("account: XUserAddAsync(options {}) call {}: already signed in with the own account", options, call);
+                return start(1, block);
+            }
             note("account: XUserAddAsync(options {}) call {}: signed out until the own account signs in", options, call);
             {
                 std::lock_guard lock(own::gCancelLock);
@@ -942,6 +942,8 @@ static long addAsyncDetour(int options, void* block) {
             }
             return start(1, block); // the request completes normally; addResult then answers "cancelled"
         }
+        // a later call is a Sign in button press (main menu, or Settings > Account after Sign out): always offer the
+        // mod's own sign-in window, even when an own account is already active, so a different one can be chosen.
         note("account: XUserAddAsync(options {}) call {}: the Sign in button: opening the sign-in window", options, call);
         own::login([block, start](bool ok) {
             if (!ok) {
