@@ -2310,16 +2310,18 @@ static Player* serverPlayer(SubClientId sub) {
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
 // (see account::own::SlotAccount): every XUser function the game might call on it is covered there.
 static void signInController(SubClientId owner, int controller) {
-    if (!account::own::gSlotSafetyReady) return note("account: a split-screen player's own account is not available right now");
-    account::own::signInForSlot([owner, controller](uint64_t xuid, std::string gamertag, std::string userToken) {
-        ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, xuid, gamertag, userToken] {
-            auto reveal = [owner] {
-                if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
-                quietFor(std::chrono::seconds(10));
-            };
+    // The temporary player already left (see offerPicker's Kind::LoginXbox); bring them back as themselves if this
+    // does not end in a successful sign-in.
+    auto rejoin = [owner, controller] { rejoinAs(owner, controller, int(owner)); };
+    if (!account::own::gSlotSafetyReady) {
+        note("account: a split-screen player's own account is not available right now");
+        return rejoin();
+    }
+    account::own::signInForSlot([owner, controller, rejoin](uint64_t xuid, std::string gamertag, std::string userToken) {
+        ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, xuid, gamertag, userToken, rejoin] {
             if (gamertag.empty()) {
                 note("account: no account was signed in for this player");
-                return reveal();
+                return rejoin();
             }
             auto  handler = controllerHandler();
             void* device  = nullptr;
@@ -2334,7 +2336,7 @@ static void signInController(SubClientId owner, int controller) {
             }
             if (!device) {
                 note("account: controller {} is not connected any more: the sign-in is dropped", controller);
-                return reveal();
+                return rejoin();
             }
             auto slot          = std::make_shared<account::own::SlotAccount>();
             slot->xuid         = xuid;
@@ -2741,10 +2743,16 @@ static void offerPicker(SubClientId owner, bool fresh) {
         pick            = pick >= 0 && pick < int(toChoice.size()) ? toChoice[pick] : -1;
         bool loginXbox = pick >= 0 && pick < int(choices.size()) && choices[pick].kind == Kind::LoginXbox;
         auto client     = ll::service::getClientInstance();
-        if (fresh) {
-            if (loginXbox) {
-                // stays hidden (spectator) until the sign-in window closes; signInForName() shows them again then
-            } else if (pick == keep || pick < 0 || pick >= int(choices.size())) { // kept: the stand-in is the chosen player
+        if (loginXbox) {
+            // the temporary player leaves right away; signInController() brings them back once signed in (or as
+            // themselves again, if the sign-in is cancelled or fails)
+            quietFor(std::chrono::seconds(30));
+            if (client) {
+                auto clients2 = client->getMinecraftGame().getClientInstanceMap();
+                if (clients2.contains(owner)) clients2.at(owner)->requestLeaveGameAsync();
+            }
+        } else if (fresh) {
+            if (pick == keep || pick < 0 || pick >= int(choices.size())) { // kept: the stand-in is the chosen player
                 if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
                 if (auto c = ll::service::getClientInstance())
                 quietFor(std::chrono::seconds(10)); // its skin line can still come
