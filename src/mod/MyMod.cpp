@@ -1725,6 +1725,7 @@ static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersL
 }
 static int whWriteDetour(void* request, void* data, uint32_t size, uint32_t* written) {
     rewriteBody(data, size);
+    if (data && size && isAuthRequest(request)) note("login: auth request (written) {}", shapeOf(static_cast<char const*>(data), size));
     return reinterpret_cast<int (*)(void*, void*, uint32_t, uint32_t*)>(gWhWrite)(request, data, size, written);
 }
 
