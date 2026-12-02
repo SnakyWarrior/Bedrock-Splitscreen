@@ -1460,6 +1460,7 @@ static uint64_t addResultDetour(uint64_t block, uint64_t out, uint64_t c, uint64
         cancelled = gCancel.erase(block) > 0;
     }
     auto hr = reinterpret_cast<Fn4>(gAddResultOrig)(block, out, c, d);
+    note("account: XUserAddResult block {:X}: real result 0x{:X}{}", block, uint32_t(hr), cancelled ? ", answered 'no default user'" : "");
     return cancelled ? kCancelled : hr;
 }
 static uint64_t registerDetour(uint64_t queue, uint64_t context, uint64_t callback, uint64_t token) {
