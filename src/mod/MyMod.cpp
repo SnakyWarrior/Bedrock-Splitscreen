@@ -1111,7 +1111,8 @@ static std::string urlDecode(std::string const& in) {
 }
 
 // One HTTPS POST. Returns the status (0 when the request failed) and the body.
-static std::pair<int, std::string> post(std::wstring const& host, std::wstring const& path, std::string const& body, bool json) {
+static std::pair<int, std::string> post(std::wstring const& host, std::wstring const& path, std::string const& body, bool json,
+                                        std::wstring const& extraHeaders = L"") {
     std::pair<int, std::string> result{0, {}};
     HINTERNET                   session = WinHttpOpen(L"SplitScreenMod", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
     if (!session) return result;
@@ -1119,6 +1120,7 @@ static std::pair<int, std::string> post(std::wstring const& host, std::wstring c
         if (HINTERNET request = WinHttpOpenRequest(connection, L"POST", path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE)) {
             std::wstring headers = json ? L"Content-Type: application/json\r\nAccept: application/json\r\nx-xbl-contract-version: 1"
                                         : L"Content-Type: application/x-www-form-urlencoded";
+            if (!extraHeaders.empty()) headers += L"\r\n" + extraHeaders;
             if (WinHttpSendRequest(request, headers.c_str(), DWORD(-1), const_cast<char*>(body.data()), DWORD(body.size()), DWORD(body.size()), 0)
                 && WinHttpReceiveResponse(request, nullptr)) {
                 DWORD status = 0, size = sizeof status;
@@ -1471,7 +1473,11 @@ struct SlotAccount {
     std::string                                                 userToken; // XBL user token: mints an XSTS token per relying party
     std::mutex                                                  xstsLock;
     std::map<std::string, std::pair<std::string, int64_t>>      xsts; // relyingParty -> {"XBL3.0 x=..." header, fetched at}
+    std::string                                                 mcToken; // Minecraft services "MCToken ..." from session/start
 };
+// Which split-screen player (sub id) a slot account plays as, so its world-entry token can be its own.
+static std::mutex                                     gSlotSubLock;
+static std::map<int, std::shared_ptr<SlotAccount>>    gSlotForSub;
 static std::mutex                            gSlotLock;
 static std::map<void*, std::shared_ptr<SlotAccount>> gSlots;
 static bool                                  gSlotSafetyReady = false; // every other XUser function is safely covered
@@ -1508,6 +1514,44 @@ static std::string slotXsts(std::shared_ptr<SlotAccount> const& slot, std::strin
     slot->xsts[relyingParty] = {header, nowSeconds()};
     return header;
 }
+// A slot account's Minecraft services session: PlayFab (title 20CA2) with its own Xbox token, then session/start with
+// the same device block the game sent for player 1. Returns the "MCToken ..." authorization, or "" on failure.
+static std::string slotMinecraftSession(std::shared_ptr<SlotAccount> const& slot) {
+    if (!slot->mcToken.empty()) return slot->mcToken;
+    auto xbox = slotXsts(slot, relyingParty("https://20CA2.playfabapi.com/"));
+    if (xbox.empty()) return note("account: no PlayFab Xbox token for {}", slot->gamertag), std::string{};
+    auto [status, body] = post(L"20CA2.playfabapi.com", L"/Client/LoginWithXbox",
+                               fmt::format("{{\"CreateAccount\":true,\"TitleId\":\"20CA2\",\"XboxToken\":\"{}\"}}", xbox), true);
+    auto ticket = jstr(body, "SessionTicket");
+    if (status != 200 || ticket.empty()) return note("account: PlayFab sign-in of {} failed (HTTP {})", slot->gamertag, status), std::string{};
+    std::string request;
+    {
+        std::lock_guard lock(gSessionBodyLock);
+        request = gSessionBody;
+    }
+    auto old = jstr(request, "token");
+    if (request.empty() || old.empty()) return note("account: the game's own session/start was not seen yet"), std::string{};
+    request.replace(request.find(old), old.size(), ticket);
+    std::tie(status, body) = post(L"authorization.franchise.minecraft-services.net", L"/api/v1.0/session/start", request, true);
+    auto header = jstr(body, "authorizationHeader");
+    note("account: Minecraft services session of {}: HTTP {}{}", slot->gamertag, status, header.empty() ? fmt::format(", answer {}", body.substr(0, 300)) : "");
+    if (status != 200 || header.empty()) return {};
+    slot->mcToken = header;
+    return header;
+}
+// A multiplayer token of the slot account for the joining player's public key ("cpk" of the token the game made).
+static std::string slotMultiplayerToken(std::shared_ptr<SlotAccount> const& slot, std::string const& publicKey) {
+    auto session = slotMinecraftSession(slot);
+    if (session.empty()) return {};
+    std::wstring auth = L"Authorization: ";
+    for (char ch : session) auth += wchar_t(static_cast<unsigned char>(ch));
+    auto [status, body] = post(L"authorization.franchise.minecraft-services.net", L"/api/v1.0/multiplayer/session/start",
+                               fmt::format("{{\"publicKey\":\"{}\"}}", publicKey), true, auth);
+    auto token = jstr(body, "signedToken");
+    note("account: multiplayer token of {}: HTTP {}{}", slot->gamertag, status, token.empty() ? fmt::format(", answer {}", body.substr(0, 300)) : "");
+    return status == 200 ? token : std::string{};
+}
+
 static ll::memory::FuncPtr gGetId = nullptr;
 // XUserGetId(user, uint64_t* xuid)
 static std::atomic<uint64_t> gRealXuid{0};
@@ -1723,8 +1767,17 @@ static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersL
     return reinterpret_cast<int (*)(void*, wchar_t const*, uint32_t, void*, uint32_t, uint32_t, uintptr_t)>(gWhSend)(request, headers, headersLength, optional, optionalLength, total,
                                                                                                                     context);
 }
+static std::mutex  gSessionBodyLock;
+static std::string gSessionBody; // the game's own session/start request (its device block and PlayFab ticket)
 static int whWriteDetour(void* request, void* data, uint32_t size, uint32_t* written) {
     rewriteBody(data, size);
+    if (data && size && size < 8192) {
+        std::string_view body(static_cast<char const*>(data), size);
+        if (body.find("\"tokenType\":\"PlayFab\"") != std::string_view::npos && body.find("\"device\"") != std::string_view::npos) {
+            std::lock_guard lock(gSessionBodyLock);
+            gSessionBody = body;
+        }
+    }
     if (data && size && isAuthRequest(request)) note("login: auth request (written) {}", shapeOf(static_cast<char const*>(data), size));
     return reinterpret_cast<int (*)(void*, void*, uint32_t, uint32_t*)>(gWhWrite)(request, data, size, written);
 }
@@ -2499,6 +2552,19 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
                 if (bits >= 0) json += char((val >> bits) & 0xFF), bits -= 8;
             }
             note("login: token claims {}", json);
+            std::shared_ptr<account::own::SlotAccount> slot;
+            if (self) {
+                std::lock_guard lock(account::own::gSlotSubLock);
+                if (auto it = account::own::gSlotForSub.find(int(self->getClientSubId())); it != account::own::gSlotForSub.end()) slot = it->second;
+            }
+            if (slot) {
+                auto key = account::own::jstr(json, "cpk");
+                auto own = key.empty() ? std::string{} : account::own::slotMultiplayerToken(slot, key);
+                if (!own.empty()) {
+                    note("login: player {} enters as {}", int(self->getClientSubId()) + 1, slot->gamertag);
+                    token->mValue = own;
+                }
+            }
         }
     }
     reinterpret_cast<void (*)(ClientInstance*, PlayerAuthenticationType, RawGameServerToken*)>(gStartWorldOrig)(self, authType, token);
@@ -2553,6 +2619,10 @@ static void signInController(SubClientId owner, int controller) {
             {
                 std::lock_guard lock(account::own::gSlotLock);
                 account::own::gSlots[handle] = slot;
+            }
+            {
+                std::lock_guard lock(account::own::gSlotSubLock);
+                account::own::gSlotForSub[int(owner)] = slot;
             }
             note("account: controller {} reconnects as {} ({})", controller, gamertag, xuid);
             tUserForDevice = handle;
