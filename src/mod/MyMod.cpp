@@ -1410,12 +1410,21 @@ static void login(std::function<void(bool)> done) {
 
 // ---- the hooks ----
 using Fn4 = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+// A real second (or third, fourth) local Xbox user, genuinely signed in via the Windows account picker for a specific
+// split-screen controller (see signInController() below): untouched by every hook below, since it is a real GDK
+// handle with its own real identity, tokens and stats already.
+static std::mutex       gSecondaryLock;
+static std::set<void*>  gSecondaryUsers;
+static bool             isSecondary(uint64_t handle) {
+    std::lock_guard lock(gSecondaryLock);
+    return gSecondaryUsers.contains(reinterpret_cast<void*>(handle));
+}
 static ll::memory::FuncPtr gGetId = nullptr;
 // XUserGetId(user, uint64_t* xuid)
 static std::atomic<uint64_t> gRealXuid{0};
 static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     auto hr = reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
-    if (!b || int32_t(hr) < 0) return hr;
+    if (!b || int32_t(hr) < 0 || isSecondary(a)) return hr;
     if (auto real = *reinterpret_cast<uint64_t*>(b); real != gXuid) gRealXuid = real;
     if (gActive) *reinterpret_cast<uint64_t*>(b) = gXuid;
     return hr;
@@ -1426,7 +1435,7 @@ static uint64_t gamertagDetour(uint64_t user, uint64_t kind, uint64_t size, uint
     auto hr = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(gGetTag)(user, kind, size, buffer, used);
     static std::atomic<int> seen{0};
     if (++seen <= 6) note("account: gamertag call: kind {} size {} -> 0x{:X}", kind, size, uint32_t(hr));
-    if (!gActive || int32_t(hr) < 0 || !buffer || size < 2 || size > 4096 || kind > 3 || gGamertag.empty()) return hr;
+    if (!gActive || int32_t(hr) < 0 || !buffer || size < 2 || size > 4096 || kind > 3 || gGamertag.empty() || isSecondary(user)) return hr;
     auto length = std::min<size_t>(gGamertag.size(), size_t(size) - 1);
     std::memcpy(reinterpret_cast<char*>(buffer), gGamertag.data(), length);
     reinterpret_cast<char*>(buffer)[length] = 0;
@@ -1457,7 +1466,7 @@ static void findOwnLocalId() {
 static std::atomic<uint64_t> gRealLocalId{0};
 static uint64_t localIdDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
     auto hr = reinterpret_cast<Fn4>(gGetLocalId)(user, out, c, d);
-    if (out && int32_t(hr) >= 0) {
+    if (out && int32_t(hr) >= 0 && !isSecondary(user)) {
         if (*reinterpret_cast<uint64_t*>(out) != gOwnLocalId) gRealLocalId = *reinterpret_cast<uint64_t*>(out);
         if (gActive && gOwnLocalId) *reinterpret_cast<uint64_t*>(out) = gOwnLocalId;
     }
@@ -1614,7 +1623,7 @@ static std::map<void*, std::string>          gPending; // block -> the url
 static std::map<void*, std::string>          gReady;   // block -> the header
 static long tokenDetour(void* user, int options, char const* method, char const* url, size_t headers, void const* headerList, size_t bodySize,
                         void const* body, void* block) {
-    if (gActive && url && block) {
+    if (gActive && url && block && !isSecondary(reinterpret_cast<uint64_t>(user))) {
         std::lock_guard lock(gPendingLock);
         gPending[block] = url;
     }
@@ -2135,54 +2144,47 @@ static Player* serverPlayer(SubClientId sub) {
     return found;
 }
 
-// "Login with Xbox" in the player picker: a lighter sign-in just to learn a Microsoft account's Xbox gamertag, to name
-// that split-screen player's nametag. Nothing is kept (every press starts a fresh sign-in): this never touches, and is
-// not touched by, the game's own Xbox identity (the "ownAccount" feature above).
-static void signInForName(SubClientId owner) {
-    std::thread([owner] {
-        using namespace account::own;
-        bool        available = false;
-        auto        code      = webCode(available);
-        std::string gamertag;
-        if (!available) note("account: WebView2 is not installed: can't show a sign-in window to name this player");
-        else if (code.empty()) note("account: the sign-in window was closed without signing in");
-        else {
-            auto [status, body] = post(L"login.live.com", L"/oauth20_token.srf",
-                                       fmt::format("client_id={}&grant_type=authorization_code&code={}&redirect_uri={}&scope={}", kClient,
-                                                   urlEncode(code), urlEncode("https://login.live.com/oauth20_desktop.srf"),
-                                                   urlEncode("service::user.auth.xboxlive.com::MBI_SSL")),
-                                       false);
-            auto access = jstr(body, "access_token");
-            if (status != 200 || access.empty()) note("account: the sign-in code was refused (HTTP {})", status);
-            else {
-                std::tie(status, body) = post(L"user.auth.xboxlive.com", L"/user/authenticate",
-                                              fmt::format("{{\"Properties\":{{\"AuthMethod\":\"RPS\",\"SiteName\":\"user.auth.xboxlive.com\","
-                                                          "\"RpsTicket\":\"t={}\"}},\"RelyingParty\":\"http://auth.xboxlive.com\",\"TokenType\":\"JWT\"}}",
-                                                          access),
-                                              true);
-                auto userToken = status == 200 ? jstr(body, "Token") : std::string{};
-                if (userToken.empty()) note("account: the Xbox Live user token failed (HTTP {})", status);
-                else {
-                    std::tie(status, body) = post(L"xsts.auth.xboxlive.com", L"/xsts/authorize",
-                                                  fmt::format("{{\"Properties\":{{\"SandboxId\":\"RETAIL\",\"UserTokens\":[\"{}\"]}},"
-                                                              "\"RelyingParty\":\"http://xboxlive.com\",\"TokenType\":\"JWT\"}}",
-                                                              userToken),
-                                                  true);
-                    if (status == 200) gamertag = jstr(body, "gtg");
-                    if (gamertag.empty()) note("account: the Xbox gamertag lookup failed (HTTP {})", status);
+// "Login with Xbox" in the player picker: the controller's own real Xbox account, the same way an extra controller
+// signs in on an actual Xbox (XUserAddAsync(options=0), the Windows account picker) rather than the Xbox app's single
+// default user. It is a genuine, separate GDK user, so its real gamertag, stats and Realms/friends access are its own
+// without any faking on our part; the hooks above (id/gamertag/localId/token) leave it alone (see isSecondary).
+static void signInController(SubClientId owner, int controller) {
+    account::signIn([owner, controller](void* user) {
+        ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, user] {
+            auto reveal = [owner] {
+                if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
+                quietFor(std::chrono::seconds(10));
+            };
+            if (!user) {
+                note("account: no second account was signed in");
+                return reveal();
+            }
+            auto handler = controllerHandler();
+            void* device = nullptr;
+            if (handler && gLastConnect.context) {
+                std::lock_guard lock(*handler->mPlayerInputsLock);
+                auto&           inputs = *handler->mPlayerInputs;
+                if (inputs.contains(controller) && !gamepadsOf(inputs.at(controller)).empty()) {
+                    device = gamepadsOf(inputs.at(controller)).front();
+                    (void)inputs.at(controller).mGamepadSupport.release(); // the device looks new to the game again
+                    inputs.at(controller).mConnectionState = PlayerInputConnectionState::Disconnected;
                 }
             }
-        }
-        if (!gamertag.empty()) note("account: naming player {} after the sign-in: {}", int(owner) + 1, gamertag);
-        // The player stayed hidden (spectator) while the sign-in window was open; show them again now, named if it
-        // succeeded, or as themselves if it was cancelled or failed.
-        ll::thread::ClientThreadExecutor::getDefault().execute([owner, gamertag] {
-            auto player = serverPlayer(owner);
-            if (player && !gamertag.empty()) player->setNameTag(gamertag);
-            if (player) hideStandIn(*player, false);
-            quietFor(std::chrono::seconds(10));
+            if (!device) {
+                note("account: controller {} is not connected any more: the sign-in is dropped", controller);
+                return reveal();
+            }
+            {
+                std::lock_guard lock(account::own::gSecondaryLock);
+                account::own::gSecondaryUsers.insert(user);
+            }
+            note("account: controller {} reconnects as the signed-in account", controller);
+            tUserForDevice = user;
+            gDeviceCallback(gLastConnect.token, gLastConnect.context, device, gLastConnect.time, 1, 0);
+            tUserForDevice = nullptr;
+            ll::thread::ClientThreadExecutor::getDefault().executeAfter(reveal, std::chrono::milliseconds(800));
         });
-    }).detach();
+    });
 }
 
 // The mod's menus are the game's own forms, shown on one player's part of the screen. Player buttons carry the
@@ -2632,7 +2634,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
             if (device) newPlayerFor(game, controller, device);
             break;
         }
-        case Kind::LoginXbox: signInForName(owner); break;
+        case Kind::LoginXbox: signInController(owner, controller); break;
         default: break;
         }
     }, fresh ? kTitleChoose : kTitleWho);
