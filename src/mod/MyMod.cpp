@@ -26,6 +26,11 @@
 #include <shellapi.h>
 #include <winhttp.h>
 
+#include <objbase.h>
+#include <unknwn.h>
+#ifndef interface
+#define interface struct
+#endif
 #include "third_party/WebView2.h"
 #include <intrin.h>
 
