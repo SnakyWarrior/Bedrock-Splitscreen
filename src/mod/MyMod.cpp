@@ -1156,6 +1156,8 @@ static std::string relyingParty(std::string_view url) {
     return std::string(url.substr(0, scheme)) + "://" + std::string(host) + "/";
 }
 
+static void findOwnLocalId();
+static void announceChange();
 // The sign-in worked: keeps the account and shows which one it is.
 static bool finishLogin(std::string const& refresh) {
     {
@@ -1169,9 +1171,10 @@ static bool finishLogin(std::string const& refresh) {
         std::lock_guard lock(gLock);
         save();
     }
-    note("account: signed in as {} (xuid {}): restart the game to use it", gGamertag, gXuid);
-    MessageBoxA(nullptr, fmt::format("Signed in as {}.\n\nRestart the game to use this account.", gGamertag).c_str(), "Split screen mod: sign in",
-                MB_OK | MB_TOPMOST | MB_SETFOREGROUND);
+    gActive = true;
+    note("account: signed in as {} (xuid {})", gGamertag, gXuid);
+    findOwnLocalId();
+    announceChange();
     return true;
 }
 
@@ -1358,9 +1361,9 @@ static ll::memory::FuncPtr gGetId = nullptr;
 static std::atomic<uint64_t> gRealXuid{0};
 static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     auto hr = reinterpret_cast<Fn4>(gGetId)(a, b, c, d);
-    if (!gActive || !b || int32_t(hr) < 0) return hr;
+    if (!b || int32_t(hr) < 0) return hr;
     if (auto real = *reinterpret_cast<uint64_t*>(b); real != gXuid) gRealXuid = real;
-    *reinterpret_cast<uint64_t*>(b) = gXuid;
+    if (gActive) *reinterpret_cast<uint64_t*>(b) = gXuid;
     return hr;
 }
 static ll::memory::FuncPtr gGetTag = nullptr;
@@ -1397,10 +1400,39 @@ static void findOwnLocalId() {
     gOwnLocalId = std::strtoull(text.c_str() + open + 1, nullptr, 10);
     note("account: the launcher knows {} as local id {}", gGamertag, gOwnLocalId);
 }
+static std::atomic<uint64_t> gRealLocalId{0};
 static uint64_t localIdDetour(uint64_t user, uint64_t out, uint64_t c, uint64_t d) {
     auto hr = reinterpret_cast<Fn4>(gGetLocalId)(user, out, c, d);
-    if (gActive && gOwnLocalId && out && int32_t(hr) >= 0) *reinterpret_cast<uint64_t*>(out) = gOwnLocalId;
+    if (out && int32_t(hr) >= 0) {
+        if (*reinterpret_cast<uint64_t*>(out) != gOwnLocalId) gRealLocalId = *reinterpret_cast<uint64_t*>(out);
+        if (gActive && gOwnLocalId) *reinterpret_cast<uint64_t*>(out) = gOwnLocalId;
+    }
     return hr;
+}
+// XUserRegisterForChangeEvent(queue, context, callback, token*): the game's callbacks are called with "signed in again" and
+// "gamertag changed" after the own account is signed in, so the game reads the user again without a restart.
+static ll::memory::FuncPtr                           gRegisterOrig = nullptr;
+static std::mutex                                    gRegLock;
+static std::vector<std::pair<uint64_t, uint64_t>>    gRegistrations; // context, callback
+static uint64_t registerDetour(uint64_t queue, uint64_t context, uint64_t callback, uint64_t token) {
+    if (callback) {
+        std::lock_guard lock(gRegLock);
+        gRegistrations.emplace_back(context, callback);
+    }
+    return reinterpret_cast<Fn4>(gRegisterOrig)(queue, context, callback, token);
+}
+static void announceChange() {
+    auto local = gOwnLocalId ? gOwnLocalId : gRealLocalId.load();
+    std::vector<std::pair<uint64_t, uint64_t>> regs;
+    {
+        std::lock_guard lock(gRegLock);
+        regs = gRegistrations;
+    }
+    note("account: telling the game the user changed ({} callbacks, local id {})", regs.size(), local);
+    ll::thread::ClientThreadExecutor::getDefault().execute([regs, local] {
+        for (int event : {0, 3}) // XUserChangeEvent::SignedInAgain, Gamertag
+            for (auto [context, callback] : regs) reinterpret_cast<void (*)(void*, uint64_t, int)>(callback)(reinterpret_cast<void*>(context), local, event);
+    });
 }
 
 // The Xbox services library asks the runtime for the real user's id itself, so its web addresses (xuid(...)) carry the
@@ -1575,12 +1607,9 @@ static void install() {
     load();
     gActive = !gRefresh.empty() && gXuid != 0 && configFlag("ownAccount");
     if (!configFlag("ownAccount")) return;
-    if (!gActive) {
-        note("account: ownAccount is on but no account is signed in: starting the sign-in");
-        login();
-        return;
-    }
+    if (!gActive) note("account: ownAccount is on but no account is signed in: starting the sign-in");
     findOwnLocalId();
+    hookFn(findWrapper(kUserGuid, 0x108), &registerDetour, &gRegisterOrig);
     if (auto tags = findWrappers(kUserGuid, 0x18); tags.size() > 1) hookFn(tags[1], &gamertagDetour, &gGetTag);
     bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0x48), &localIdDetour, &gGetLocalId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
@@ -1600,6 +1629,7 @@ static void install() {
     }
     note("account: own account {} ({}): {}", gGamertag, gXuid, ok ? "the game gets this id and its tokens" : "ERROR: some of the game's user functions were not found");
     if (!ok) gActive = false;
+    else if (gRefresh.empty() || !gXuid) login();
 }
 } // namespace own
 
