@@ -1215,6 +1215,19 @@ static uint64_t idDetour(uint64_t a, uint64_t b, uint64_t c, uint64_t d) {
     *reinterpret_cast<uint64_t*>(b) = gXuid;
     return hr;
 }
+static ll::memory::FuncPtr gGetTag = nullptr;
+// XUserGetGamertag(user, kind, bufferSize, buffer, size_t* used): the own gamertag for every kind
+static uint64_t gamertagDetour(uint64_t user, uint64_t kind, uint64_t size, uint64_t buffer, uint64_t used) {
+    auto hr = reinterpret_cast<uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t)>(gGetTag)(user, kind, size, buffer, used);
+    static std::atomic<int> seen{0};
+    if (++seen <= 6) note("account: gamertag call: kind {} size {} -> 0x{:X}", kind, size, uint32_t(hr));
+    if (!gActive || int32_t(hr) < 0 || !buffer || size < 2 || size > 4096 || kind > 3 || gGamertag.empty()) return hr;
+    auto length = std::min<size_t>(gGamertag.size(), size_t(size) - 1);
+    std::memcpy(reinterpret_cast<char*>(buffer), gGamertag.data(), length);
+    reinterpret_cast<char*>(buffer)[length] = 0;
+    if (used) *reinterpret_cast<size_t*>(used) = length + 1;
+    return hr;
+}
 // XUserGetLocalId(user, uint64_t* id): LeviLauncher names the signed-in player in the menu from this id (its cache
 // Cache/gamertags.json lists id -> gamertag), so the id the cache knows for the own gamertag is given.
 static ll::memory::FuncPtr gGetLocalId = nullptr;
@@ -1420,6 +1433,7 @@ static void install() {
         return;
     }
     findOwnLocalId();
+    if (auto tags = findWrappers(kUserGuid, 0x18); tags.size() > 1) hookFn(tags[1], &gamertagDetour, &gGetTag);
     bool ok = hookFn(findWrapper(kUserGuid, 0x58), &idDetour, &gGetId) && hookFn(findWrapper(kUserGuid, 0x48), &localIdDetour, &gGetLocalId)
               && hookFn(findWrapper(kUserGuid, 0xB8), &tokenDetour, reinterpret_cast<ll::memory::FuncPtr*>(&gTokenOrig))
               && hookFn(findWrapper(kUserGuid, 0xC0), &sizeDetour, &gSizeOrig) && hookFn(findWrapper(kUserGuid, 0xC8), &resultDetour, &gResultOrig);
