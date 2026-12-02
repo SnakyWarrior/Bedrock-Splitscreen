@@ -2173,10 +2173,14 @@ static void signInForName(SubClientId owner) {
                 }
             }
         }
-        if (gamertag.empty()) return;
-        note("account: naming player {} after the sign-in: {}", int(owner) + 1, gamertag);
+        if (!gamertag.empty()) note("account: naming player {} after the sign-in: {}", int(owner) + 1, gamertag);
+        // The player stayed hidden (spectator) while the sign-in window was open; show them again now, named if it
+        // succeeded, or as themselves if it was cancelled or failed.
         ll::thread::ClientThreadExecutor::getDefault().execute([owner, gamertag] {
-            if (auto player = serverPlayer(owner)) player->setNameTag(gamertag);
+            auto player = serverPlayer(owner);
+            if (player && !gamertag.empty()) player->setNameTag(gamertag);
+            if (player) hideStandIn(*player, false);
+            quietFor(std::chrono::seconds(10));
         });
     }).detach();
 }
@@ -2563,7 +2567,9 @@ static void offerPicker(SubClientId owner, bool fresh) {
         bool loginXbox = pick >= 0 && pick < int(choices.size()) && choices[pick].kind == Kind::LoginXbox;
         auto client     = ll::service::getClientInstance();
         if (fresh) {
-            if (pick == keep || loginXbox || pick < 0 || pick >= int(choices.size())) { // kept: the stand-in is the chosen player
+            if (loginXbox) {
+                // stays hidden (spectator) until the sign-in window closes; signInForName() shows them again then
+            } else if (pick == keep || pick < 0 || pick >= int(choices.size())) { // kept: the stand-in is the chosen player
                 if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
                 if (auto c = ll::service::getClientInstance())
                 quietFor(std::chrono::seconds(10)); // its skin line can still come
