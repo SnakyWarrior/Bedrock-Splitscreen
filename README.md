@@ -24,13 +24,13 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 
 ## Screenshots
 
-**A new controller chooses who plays.** The screen splits, and the new player's part stays black with this menu until you pick someone (it closes by itself after 10 seconds):
+**A new controller chooses who plays.** The screen splits, and the new player's part stays black with this menu until you pick someone (it closes by itself after 10 seconds): sign in with Xbox, one of the Microsoft accounts this PC remembers, or a local player:
 
-![Choose your player](docs/menu-choose.png)
+![Choose your player](docs/menu-choose.webp)
 
-**The Split screen menu**, from the pause menu: the layout, the players with their status, swapping places, removing a player (X):
+**The Split screen menu**, from the pause menu: the layout, the players with their status, the accounts and local players to switch to, removing a player (X). Here player 4 plays as their own account, DragonBorn47180, with its own name and skin:
 
-<p align="center"><img src="docs/menu-splitscreen-close.png" alt="Split screen menu" width="460"></p>
+![Split screen menu](docs/menu-splitscreen.webp)
 
 **The name tag button** in the pause menu opens it:
 
