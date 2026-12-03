@@ -356,6 +356,7 @@ static void  nameLocalPlayer(int controller, std::string gamertag, int tries);
 namespace account::own {
 int                                 slotsPlaying();
 bool                                controllerSignedIn(int controller);
+void                                signOutController(int controller);
 std::pair<uint64_t, std::string>    savedAccount(int index); // xuid 0 when there is none
 } // namespace account::own
 static void  freeFirstPad(IMinecraftGame& game, void* pad);
@@ -3439,12 +3440,11 @@ static void offerPicker(SubClientId owner, bool fresh) {
 // resource pack's server_form.json) asks who is playing; picking someone else swaps that player in.
 static void startJoin(IMinecraftGame& game, int slot) {
     auto clients = game.getClientInstanceMap();
+    // A controller that played as an account is asked again, like a new one: its account is first in the list of
+    // remembered accounts ("Choose your player"), so it signs out here and signs in again from there.
     if (account::own::controllerSignedIn(slot)) {
-        int sub = accountSub(clients, SubClientId::PrimaryClient);
-        if (sub < 0) return;
-        note("picker: controller {} is signed in: it joins as its account", slot);
-        quietFor(std::chrono::seconds(10));
-        return joinAs(game, slot, sub);
+        account::own::signOutController(slot);
+        note("picker: controller {} played as an account: it is asked again", slot);
     }
     int  sub     = 1;
     while (sub <= 3 && clients.contains(SubClientId(sub))) ++sub;
