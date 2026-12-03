@@ -2640,14 +2640,33 @@ static void traceUserManager(IMinecraftGame& game) {
 static std::string tokenShape(std::string const& t) { return fmt::format("{} chars, starts '{}'", t.size(), t.substr(0, 14)); }
 // ClientInstance's "enter the world" (rva 659CA50 in 1.26.60: this, authType, RawGameServerToken&&), for player 1 and
 // for split-screen players alike.
-static std::mutex  gSelfIdLock;
-static std::string gPendingSelfId; // set when an account player is about to connect
-static std::string accountSelfId(uint64_t xuid) {
-    auto     text = fmt::format("splitscreen-account:{}", xuid);
-    uint64_t a = 14695981039346656037ull, b = 1099511628211ull ^ 0x5bd1e995;
-    for (unsigned char ch : text) a = (a ^ ch) * 1099511628211ull, b = (b ^ ch) * 0x100000001b3ull + 0x9e3779b97f4a7c15ull;
-    return fmt::format("{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}", uint32_t(a >> 32), uint16_t(a >> 16), uint16_t(a) & 0xFFF,
-                       (uint16_t(b >> 48) & 0x3FFF) | 0x8000, b & 0xFFFFFFFFFFFFull);
+// The world finds a player's character by its ids in order (account, ..., "SelfSignedId") and links a new account to
+// the character of its SelfSignedId. A split-screen player's SelfSignedId is that of its split-screen slot (the
+// "leguuid" of the game's own token for it), so an account that joined on slot 1 got saved local player 1's
+// character. The world-side id walk (rva 10959C0 in 1.26.60: PlayerStorageIds const&, callback) gets, for an account
+// with a split-screen slot's SelfSignedId, one made from its account id instead (stable across sessions).
+static std::mutex            gSelfIdLock;
+static std::set<std::string> gSlotSelfIds; // the SelfSignedIds of the split-screen slots seen so far
+static ll::memory::FuncPtr   gIdWalkOrig = nullptr;
+// PlayerStorageIds: MsaId, GuestId, PlatformId, PlatformOnlineId, PlatformOfflineId, SelfSignedId, RandomClientId.
+struct StorageIds {
+    std::string id[7];
+};
+static void idWalkDetour(StorageIds const* ids, void* callback) {
+    auto orig = reinterpret_cast<void (*)(StorageIds const*, void*)>(gIdWalkOrig);
+    if (!ids || ids->id[0].empty()) return orig(ids, callback);
+    {
+        std::lock_guard lock(gSelfIdLock);
+        if (!gSlotSelfIds.contains(ids->id[5])) return orig(ids, callback);
+    }
+    StorageIds own = *ids;
+    uint64_t   h   = 14695981039346656037ull;
+    for (unsigned char ch : ids->id[0]) h = (h ^ ch) * 1099511628211ull;
+    own.id[5] = fmt::format("{:08x}-5eed-4{:03x}-8{:03x}-{:012x}", uint32_t(h >> 32), uint32_t(h >> 20) & 0xFFF, uint32_t(h >> 8) & 0xFFF,
+                            (h & 0xFFFFFFFFFFFFull) ^ 0x5011173c4ee5ull);
+    note("account: the world looks up account {} with SelfSignedId {} instead of the split-screen slot's {}", ids->id[0], own.id[5],
+         ids->id[5]);
+    orig(&own, callback);
 }
 static ll::memory::FuncPtr gStartWorldOrig = nullptr;
 // The gamertag each split-screen player (sub id) entered the world with, when it plays as its own account.
@@ -2673,6 +2692,10 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
         };
         if (auto json = claims(token->mValue); !json.empty()) {
             note("login: token claims {}", json);
+            if (auto legacy = account::own::jstr(json, "leguuid"); !legacy.empty()) {
+                std::lock_guard lock(gSelfIdLock);
+                gSlotSelfIds.insert(legacy);
+            }
             std::shared_ptr<account::own::SlotAccount> slot;
             if (self) {
                 std::lock_guard lock(account::own::gSlotSubLock);
@@ -2695,8 +2718,6 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
                     }
                     token->mValue = own;
                     nameLocalPlayer(self->getControllerId(), slot->gamertag, 0);
-                    std::lock_guard lock(gSelfIdLock);
-                    gPendingSelfId = accountSelfId(slot->xuid);
                 }
             }
         }
@@ -2736,30 +2757,6 @@ static void* localNameDetour(void* out, void* name, uint64_t sub, uint64_t d) {
         if (auto it = gSubName.find(int(uint8_t(sub))); it != gSubName.end()) *static_cast<std::string*>(out) = it->second;
     }
     return r;
-}
-
-// The world keeps each player under its account id and also under the "SelfSignedId" of the client data, which is
-// the same for everyone on a split-screen slot: an account that joined on slot 1 was given saved local player 1's
-// character. Account players get a SelfSignedId of their own (from their xuid, stable across sessions).
-// rva 4C9400 in 1.26.60 builds the client data; its 4th argument is the SelfSignedId (std::string const&), and it has
-// 26 arguments in all (stack reads up to [rbp+0x238]); 32 are passed on, the extra ones are harmless.
-using U = uint64_t;
-static ll::memory::FuncPtr gClientDataOrig = nullptr;
-static U clientDataDetour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, U a10, U a11, U a12, U a13, U a14, U a15, U a16,
-                          U a17, U a18, U a19, U a20, U a21, U a22, U a23, U a24, U a25, U a26, U a27, U a28, U a29, U a30, U a31,
-                          U a32) {
-    std::string mine;
-    {
-        std::lock_guard lock(gSelfIdLock);
-        mine.swap(gPendingSelfId);
-    }
-    auto* original = a4 ? reinterpret_cast<std::string const*>(a4) : nullptr;
-    note("login: client data with SelfSignedId {}{}", original ? *original : "?", mine.empty() ? "" : fmt::format(" -> {} (account)", mine));
-    if (!mine.empty()) a4 = reinterpret_cast<U>(&mine);
-    return reinterpret_cast<U (*)(U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U)>(
-        gClientDataOrig
-    )(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28,
-      a29, a30, a31, a32);
 }
 
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
@@ -3617,8 +3614,8 @@ bool MyMod::enable() {
     }
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x659CA50), reinterpret_cast<ll::memory::FuncPtr>(&startWorldDetour),
                      &gStartWorldOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
-    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4C9400), reinterpret_cast<ll::memory::FuncPtr>(&clientDataDetour),
-                     &gClientDataOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x10959C0), reinterpret_cast<ll::memory::FuncPtr>(&idWalkDetour),
+                     &gIdWalkOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4EFD20), reinterpret_cast<ll::memory::FuncPtr>(&localNameDetour),
                      &gLocalNameOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
