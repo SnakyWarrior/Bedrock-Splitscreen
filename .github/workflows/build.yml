@@ -21,9 +21,10 @@ jobs:
         with:
           path: |
             ~/AppData/Local/.xmake
-          key: xmake-packages-levilamina-26.60
+          # a new key every run, so the packages downloaded by this run (a newer LeviLamina) are kept for the next one
+          key: xmake-packages-levilamina-26.60-${{ github.run_id }}
           restore-keys: |
-            xmake-
+            xmake-packages-levilamina-26.60
 
       - name: Setup LLVM
         uses: ZhongRuoyu/setup-llvm@v0
