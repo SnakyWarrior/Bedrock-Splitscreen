@@ -2977,7 +2977,7 @@ static void openSettings(int who) {
                 if (id == 0) firstPad = pads.front();
             }
     }
-    enum class Act { Horizontal, Vertical, Swap, Kick, FreePad, Join, Done, Nothing };
+    enum class Act { Horizontal, Vertical, Swap, Kick, FreePad, Join, Account, Done, Nothing };
     struct Item {
         Act act;
         int sub;
@@ -3022,14 +3022,34 @@ static void openSettings(int who) {
                 buttons.push_back(sub == 0 ? kPadButton : kKickButton);
                 pictures.push_back(sub == 0 ? "textures/ui/controller_glyph" : "textures/splitscreen/cross");
             }
-        } else if (who != 0) { // a saved player who is not playing: this player switches to them
+        }
+        // a saved player who is not playing: this player switches to them. Also this player's own saved local
+        // player while it plays as a Microsoft account (accounts come on top of the local players, never instead).
+        bool ownAccount = sub == who && it != clients.end() && it->second && account::own::accountOfController(it->second->getControllerId());
+        if (who != 0 && (it == clients.end() || !it->second || ownAccount)) {
             items.push_back({Act::Join, sub});
-            buttons.push_back(name);
+            buttons.push_back(localName(clients, sub, true));
             pictures.push_back(kNameTag);
             items.push_back({Act::Nothing, -1});
             buttons.push_back("[tag:Not playing]");
             pictures.emplace_back();
         }
+    }
+    if (who != 0) { // the Microsoft accounts this PC remembers for split-screen players, when not playing
+        std::set<std::string> playing;
+        for (auto& [sub, c] : clients)
+            if (c)
+                if (auto account = account::own::accountOfController(c->getControllerId())) playing.insert(account->gamertag);
+        auto saved = account::own::savedSlots();
+        for (int i = 0; i < int(saved.size()); ++i)
+            if (!playing.contains(saved[i].gamertag)) {
+                items.push_back({Act::Account, i});
+                buttons.push_back(saved[i].gamertag);
+                pictures.push_back(kNameTag);
+                items.push_back({Act::Nothing, -1});
+                buttons.push_back("[tag:Not playing]");
+                pictures.emplace_back();
+            }
     }
     items.push_back({Act::Done, -1});
     buttons.push_back("[d]");
@@ -3079,7 +3099,13 @@ static void openSettings(int who) {
             }
             return;
         case Act::Join:
-            if (who > 0 && myPad >= 0) rejoinAs(SubClientId(who), myPad, item.sub, 0);
+            if (who > 0 && myPad >= 0) {
+                account::own::signOutController(myPad); // a local player now
+                rejoinAs(SubClientId(who), myPad, item.sub, 0);
+            }
+            return;
+        case Act::Account:
+            if (who > 0 && myPad >= 0) signInController(SubClientId(who), myPad, item.sub);
             return;
         default: return;
         }
