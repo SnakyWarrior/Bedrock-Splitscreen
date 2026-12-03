@@ -348,6 +348,7 @@ static void accountTest();
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
 static void signInController(SubClientId owner, int controller, int saved);
 static void* firstPlayerPad();
+static void  freeFirstPad(IMinecraftGame& game, void* pad);
 static std::atomic_bool gViewportFromTop = true;
 
 static void runTrigger(std::string const& cmd, int arg) {
