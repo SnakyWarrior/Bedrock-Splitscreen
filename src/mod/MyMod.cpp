@@ -71,6 +71,7 @@
 #include "mc/locale/Localization.h"
 #include "mc/deps/core/math/Color.h"
 #include "mc/network/LoopbackPacketSender.h"
+#include "mc/network/ServerNetworkHandler.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/packet/TextPacket.h"
 #include "mc/world/level/GameType.h"
@@ -536,6 +537,19 @@ static bool isQuietJoinMessage(Packet const& packet) {
     auto  msg  = std::get_if<TextPacketPayload::MessageAndParams>(&body);
     // joined, left, and "edited the character appearance" (skin) lines
     return msg && msg->mMessage->find("multiplayer.player.") != std::string::npos;
+}
+
+// Why the world sends a player away (a split-screen player is sometimes dropped as it joins; the reason was unknown).
+LL_AUTO_TYPE_INSTANCE_HOOK(KickReasonHook, ll::memory::HookPriority::Normal, ServerNetworkHandler,
+                           &ServerNetworkHandler::disconnectClientWithMessage, void, NetworkIdentifier const& id, SubClientId subId,
+                           Connection::DisconnectFailReason reason, std::string const& message, std::optional<std::string> filtered) {
+    note("world: player {} sent away, reason {} '{}'", int(subId) + 1, int(reason), message);
+    origin(id, subId, reason, message, std::move(filtered));
+}
+LL_AUTO_TYPE_INSTANCE_HOOK(KickHook, ll::memory::HookPriority::Normal, ServerNetworkHandler, &ServerNetworkHandler::disconnectClient,
+                           void, NetworkIdentifier const& id, SubClientId const subId, Connection::DisconnectFailReason const reason) {
+    note("world: player {} disconnected by the world, reason {}", int(subId) + 1, int(reason));
+    origin(id, subId, reason);
 }
 
 LL_AUTO_TYPE_INSTANCE_HOOK(QuietBroadcastHook, ll::memory::HookPriority::Normal, LoopbackPacketSender,
