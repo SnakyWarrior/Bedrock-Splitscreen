@@ -348,6 +348,7 @@ static void accountTest();
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
 static void signInController(SubClientId owner, int controller, int saved);
 static void* firstPlayerPad();
+namespace account::own { int slotsPlaying(); }
 static void  freeFirstPad(IMinecraftGame& game, void* pad);
 static std::atomic_bool gViewportFromTop = true;
 
@@ -371,8 +372,9 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "slot") { // test: the player on controller `arg` becomes the first saved split-screen account
         for (auto& [sub, other] : game.getClientInstanceMap())
             if (other && other->getControllerId() == arg && sub != SubClientId::PrimaryClient) {
-                note("trigger slot: player {} on controller {} signs in as the first saved account", int(sub) + 1, arg);
-                return signInController(sub, arg, 0);
+                int saved = account::own::slotsPlaying(); // the next saved account not playing yet
+                note("trigger slot: player {} on controller {} signs in as saved account {}", int(sub) + 1, arg, saved);
+                return signInController(sub, arg, saved);
             }
         return note("trigger slot: no split-screen player on controller {}", arg);
     }
@@ -1552,6 +1554,10 @@ static std::mutex  gSessionBodyLock;
 static std::string gSessionBody; // the game's own session/start request (its device block and PlayFab ticket)
 static std::mutex                                     gSlotSubLock;
 static std::map<int, std::shared_ptr<SlotAccount>>    gSlotForSub;
+int slotsPlaying() {
+    std::lock_guard lock(gSlotSubLock);
+    return int(gSlotForSub.size());
+}
 static std::mutex                            gSlotLock;
 static std::map<void*, std::shared_ptr<SlotAccount>> gSlots;
 static bool                                  gSlotSafetyReady = false; // every other XUser function is safely covered
@@ -2611,18 +2617,21 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
     note("login: player {} enters with auth type {} and token {}", self ? int(self->getClientSubId()) + 1 : 0, int(authType),
          token ? tokenShape(token->mValue) : std::string("none"));
     if (token) { // research: the token's claims (its middle, base64url JSON), without the signature
-        auto const& t = token->mValue;
-        auto        a1 = t.find('.'), a2 = a1 == std::string::npos ? a1 : t.find('.', a1 + 1);
-        if (a2 != std::string::npos) {
-            std::string b64 = t.substr(a1 + 1, a2 - a1 - 1), json;
-            int         val = 0, bits = -8;
-            for (char ch : b64) {
+        auto claims = [](std::string const& t) {
+            auto        a1 = t.find('.'), a2 = a1 == std::string::npos ? a1 : t.find('.', a1 + 1);
+            std::string json;
+            if (a2 == std::string::npos) return json;
+            int val = 0, bits = -8;
+            for (char ch : t.substr(a1 + 1, a2 - a1 - 1)) {
                 int v = ch >= 'A' && ch <= 'Z' ? ch - 'A' : ch >= 'a' && ch <= 'z' ? ch - 'a' + 26 : ch >= '0' && ch <= '9' ? ch - '0' + 52
                       : ch == '-' || ch == '+' ? 62 : ch == '_' || ch == '/' ? 63 : -1;
                 if (v < 0) continue;
                 val = (val << 6) + v, bits += 6;
                 if (bits >= 0) json += char((val >> bits) & 0xFF), bits -= 8;
             }
+            return json;
+        };
+        if (auto json = claims(token->mValue); !json.empty()) {
             note("login: token claims {}", json);
             std::shared_ptr<account::own::SlotAccount> slot;
             if (self) {
@@ -2633,7 +2642,7 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
                 auto key = account::own::jstr(json, "cpk");
                 auto own = key.empty() ? std::string{} : account::own::slotMultiplayerToken(slot, key);
                 if (!own.empty()) {
-                    note("login: player {} enters as {}", int(self->getClientSubId()) + 1, slot->gamertag);
+                    note("login: player {} enters as {}, claims {}", int(self->getClientSubId()) + 1, slot->gamertag, claims(own));
                     token->mValue = own;
                 }
             }
