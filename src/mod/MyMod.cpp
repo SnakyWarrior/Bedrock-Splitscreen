@@ -356,6 +356,7 @@ static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries =
 static void signInController(SubClientId owner, int controller, int saved);
 static void* firstPlayerPad();
 static void  nameLocalPlayer(int controller, std::string gamertag, int tries);
+static std::string callers();
 namespace account::own {
 int                                 slotsPlaying();
 bool                                controllerSignedIn(int controller);
@@ -2099,6 +2100,8 @@ static uint64_t            setUrlDetour(uint64_t call, uint64_t method, uint64_t
     auto real = gRealXuid.load();
     static std::atomic<int> seen{0};
     if (url && ++seen <= 120) note("account: web address {}", std::string(reinterpret_cast<char const*>(url)).substr(0, 110));
+    if (url && std::string_view(reinterpret_cast<char const*>(url)).find("player/inventory") != std::string_view::npos)
+        note("purchases: inventory request made from{}", callers()); // research
     if (url && std::string_view(reinterpret_cast<char const*>(url)).find("authorization.franchise") != std::string_view::npos) {
         note("login: auth call {} {}", reinterpret_cast<char const*>(method ? method : reinterpret_cast<uint64_t>("?")), reinterpret_cast<char const*>(url));
         std::lock_guard lock(gAuthCallLock);
@@ -2966,8 +2969,8 @@ static void* addCharacterDetour(void* self, int type, std::string const* pfid) {
 // this, out, profile type, appearance, std::string const& playFabId, callback).
 static ll::memory::FuncPtr gCreatePersonaOrig = nullptr, gPersonaOnUserOrig = nullptr;
 static std::string callers() { // research: the game's return addresses on this thread's stack
-    void* frames[12];
-    auto  n   = RtlCaptureStackBackTrace(1, 12, frames, nullptr);
+    void* frames[24];
+    auto  n   = RtlCaptureStackBackTrace(1, 24, frames, nullptr);
     auto  out = std::string{};
     for (USHORT i = 0; i < n; ++i) {
         auto a = uintptr_t(frames[i]);
