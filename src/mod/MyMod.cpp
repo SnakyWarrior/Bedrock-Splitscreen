@@ -940,9 +940,19 @@ static void pollTrigger() {
     static std::string lastScreen; // logged so the pause check can be fixed if the game renames its screens
     if (auto top = client ? client->getTopScreenName() : std::string(); top != lastScreen) {
         note("screen: {}", lastScreen = top);
-        if (top.find("DressingRoom") == std::string::npos && top.find("character_creator") == std::string::npos
-            && top.find("persona") == std::string::npos)
-            account::own::setDressingOwner("");
+    }
+    // The purchases go back to player 1's once no player has a Dressing Room screen open (each player's own screens:
+    // player 1 pausing must not end another player's Dressing Room).
+    if (client && tick % 10 == 0) {
+        bool dressing = false;
+        for (auto& [sub, other] : client->getMinecraftGame().getClientInstanceMap())
+            if (other) {
+                auto name = other->getTopScreenName();
+                if (name.find("DressingRoom") != std::string::npos || name.find("character_creator") != std::string::npos
+                    || name.find("persona") != std::string::npos)
+                    dressing = true;
+            }
+        if (!dressing) account::own::setDressingOwner("");
     }
     static bool f9WasDown = false; // F9 writes the controller table to the log (edge-detected)
     bool        f9        = (GetAsyncKeyState(VK_F9) & 0x8000) && pid == GetCurrentProcessId();
