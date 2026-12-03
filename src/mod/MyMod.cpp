@@ -2407,6 +2407,7 @@ static void fireConnection(IClientInstance& client, bool connected, int id) {
 }
 
 using ClientMap = std::map<SubClientId, std::shared_ptr<IClientInstance>>;
+static int accountSub(ClientMap const& clients, SubClientId leaving);
 
 static IClientInstance* clientWithController(ClientMap const& clients, int id) {
     for (auto& [sub, client] : clients)
@@ -2646,10 +2647,6 @@ static std::map<int, std::string> gSubName;
 static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType authType, RawGameServerToken* token) {
     note("login: player {} enters with auth type {} and token {}", self ? int(self->getClientSubId()) + 1 : 0, int(authType),
          token ? tokenShape(token->mValue) : std::string("none"));
-    if (self) {
-        std::lock_guard lock(gSubNameLock);
-        gSubName.erase(int(self->getClientSubId())); // a local player unless its account is found below
-    }
     if (token) { // research: the token's claims (its middle, base64url JSON), without the signature
         auto claims = [](std::string const& t) {
             auto        a1 = t.find('.'), a2 = a1 == std::string::npos ? a1 : t.find('.', a1 + 1);
@@ -2689,8 +2686,6 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
                     }
                     token->mValue = own;
                     nameLocalPlayer(self->getControllerId(), slot->gamertag, 0);
-                    std::lock_guard lock(gSubNameLock);
-                    gSubName[int(self->getClientSubId())] = slot->gamertag;
                 }
             }
         }
@@ -2825,8 +2820,11 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
                         std::lock_guard lock(account::own::gSlotSubLock);
                         account::own::gSlotForController[slot] = account;
                     }
-                    if (auto c = ll::service::getClientInstance()) allowJoinFor(c->getMinecraftGame(), slot);
-                    rejoinAs(owner, slot, int(owner));
+                    auto c = ll::service::getClientInstance();
+                    if (!c) return;
+                    allowJoinFor(c->getMinecraftGame(), slot);
+                    int sub = accountSub(c->getMinecraftGame().getClientInstanceMap(), owner);
+                    rejoinAs(owner, slot, sub < 0 ? int(owner) : sub);
                 },
                 std::chrono::milliseconds(800)
             );
@@ -3113,6 +3111,11 @@ static void openSettings(int who) {
 }
 
 static void joinAs(IMinecraftGame& game, int controllerId, int sub) {
+    {   // a signed-in controller's player is shown as its account; any other player keeps the game's local name
+        std::lock_guard lock(gSubNameLock);
+        if (auto account = account::own::accountOfController(controllerId)) gSubName[sub] = account->gamertag;
+        else gSubName.erase(sub);
+    }
     gWantedSub = sub;
     gNoMenuFor.insert(sub);
     note("picker: controller {} joins as saved player {}", controllerId, sub);
@@ -3120,6 +3123,14 @@ static void joinAs(IMinecraftGame& game, int controllerId, int sub) {
     game.addSubClientInstanceAndAssociateToUser(controllerId);
     tOurJoin = false;
     gWantedSub = -1;
+}
+
+// The sub id a signed-in account plays on: the highest free one (`leaving` counts as free), so the saved local players
+// 1, 2, 3 keep their own as long as possible. -1 when all are taken.
+static int accountSub(ClientMap const& clients, SubClientId leaving) {
+    for (int sub = 3; sub >= 1; --sub)
+        if (!clients.contains(SubClientId(sub)) || SubClientId(sub) == leaving) return sub;
+    return -1;
 }
 
 // Player `leaving` leaves, then its controller joins again as saved player `sub`.
@@ -3330,6 +3341,13 @@ static void offerPicker(SubClientId owner, bool fresh) {
 // resource pack's server_form.json) asks who is playing; picking someone else swaps that player in.
 static void startJoin(IMinecraftGame& game, int slot) {
     auto clients = game.getClientInstanceMap();
+    if (account::own::controllerSignedIn(slot)) {
+        int sub = accountSub(clients, SubClientId::PrimaryClient);
+        if (sub < 0) return;
+        note("picker: controller {} is signed in: it joins as its account", slot);
+        quietFor(std::chrono::seconds(10));
+        return joinAs(game, slot, sub);
+    }
     int  sub     = 1;
     while (sub <= 3 && clients.contains(SubClientId(sub))) ++sub;
     if (sub > 3) return;
