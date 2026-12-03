@@ -3806,6 +3806,19 @@ static void startJoin(IMinecraftGame& game, int slot) {
     gFreshSlot = slot;
     gFreshAt   = std::chrono::steady_clock::now();
     quietFor(std::chrono::seconds(30));
+    // A player the game dropped as it joined can stay in the world without a screen; the world then turns away every
+    // new player with its id (ServerIdConflict). It is sent away first.
+    if (auto stale = serverPlayer(SubClientId(sub))) {
+        note("picker: player {} is still in the world without a screen: sent away before joining", sub + 1);
+        stale->disconnect("");
+        ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+            [slot, sub] {
+                if (auto c = ll::service::getClientInstance()) joinAs(c->getMinecraftGame(), slot, sub);
+            },
+            std::chrono::seconds(1)
+        );
+        return;
+    }
     joinAs(game, slot, sub);
 }
 
