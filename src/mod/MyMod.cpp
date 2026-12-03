@@ -3284,7 +3284,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
         for (auto& [id, input] : *handler->mPlayerInputs)
             if (!gamepadsOf(input).empty()) withPad.insert(id);
     }
-    enum class Kind { Keep, TakeOver, Offline, NewPlayer, LoginXbox };
+    enum class Kind { Keep, TakeOver, Offline, NewPlayer, LoginXbox, Account };
     struct Choice {
         Kind        kind;
         int         value; // controller id (TakeOver) or sub id (Offline)
@@ -3322,6 +3322,21 @@ static void offerPicker(SubClientId owner, bool fresh) {
         buttons.push_back(tr("splitscreen.newPlayer"));
         pictures.emplace_back();
     }
+    // The Microsoft accounts this PC remembers (not playing now), right after "Login with Xbox", then the local players.
+    {
+        std::set<std::string> playing;
+        for (auto& [sub, c] : clients)
+            if (c)
+                if (auto account = account::own::accountOfController(c->getControllerId())) playing.insert(account->gamertag);
+        auto saved = account::own::savedSlots();
+        for (int i = int(saved.size()) - 1; i >= 0; --i) // inserted at the top, so the latest ends up first
+            if (!playing.contains(saved[i].gamertag)) {
+                toChoice.insert(toChoice.begin(), {int(choices.size()), -1});
+                choices.push_back({Kind::Account, i, owner});
+                buttons.insert(buttons.begin(), {saved[i].gamertag, "[tag:Not playing]"});
+                pictures.insert(pictures.begin(), {kNameTag, ""});
+            }
+    }
     // "Login with Xbox": first in the list, names this controller's player after a Microsoft account's gamertag.
     toChoice.insert(toChoice.begin(), int(choices.size()));
     choices.push_back({Kind::LoginXbox, 0, owner});
@@ -3333,7 +3348,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
     note("picker: menu for player {} ({} choices)", int(owner) + 1, choices.size());
     showMenu(owner, tr("splitscreen.picker.body"), buttons, pictures, [=](int pick) {
         pick            = pick >= 0 && pick < int(toChoice.size()) ? toChoice[pick] : -1;
-        bool loginXbox = pick >= 0 && pick < int(choices.size()) && choices[pick].kind == Kind::LoginXbox;
+        bool loginXbox = pick >= 0 && pick < int(choices.size()) && (choices[pick].kind == Kind::LoginXbox || choices[pick].kind == Kind::Account);
         auto client     = ll::service::getClientInstance();
         if (loginXbox) {
             // the temporary player leaves right away; signInController() brings them back once signed in (or as
@@ -3356,7 +3371,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
         if (!client || pick == keep || pick < 0 || pick >= int(choices.size())) return; // closed, or kept
         auto& game   = client->getMinecraftGame();
         auto& choice = choices[pick];
-        if (signedIn && choice.kind != Kind::LoginXbox) {
+        if (signedIn && choice.kind != Kind::LoginXbox && choice.kind != Kind::Account) {
             account::own::signOutController(controller);
             note("picker: controller {} signs out of its account", controller);
             if (choice.kind == Kind::Offline && choice.value == int(owner)) return rejoinAs(owner, controller, int(owner));
@@ -3413,6 +3428,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
             break;
         }
         case Kind::LoginXbox: signInController(owner, controller); break;
+        case Kind::Account: signInController(owner, controller, choice.value); break; // no window: its saved sign-in
         default: break;
         }
     }, fresh ? kTitleChoose : kTitleWho);
