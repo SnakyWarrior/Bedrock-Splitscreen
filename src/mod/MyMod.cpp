@@ -2702,9 +2702,23 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
                 account::own::gSlotForSub[int(owner)] = slot;
             }
             note("account: controller {} reconnects as {} ({})", controller, gamertag, xuid);
+            // The game hands a connecting controller to the first slot with a user and no controller (player 1's when
+            // it plays on keyboard): hide the other slots' users during the reconnect, as newPlayerFor does.
+            std::vector<std::pair<void**, void*>> hidden;
+            {
+                std::lock_guard lock(*handler->mPlayerInputsLock);
+                for (auto& [id, input] : *handler->mPlayerInputs) {
+                    auto u = reinterpret_cast<void**>(&input.mMappedUser);
+                    if (id != controller && *u) hidden.emplace_back(u, *u), *u = nullptr;
+                }
+            }
             tUserForDevice = handle;
             gDeviceCallback(gLastConnect.token, gLastConnect.context, device, gLastConnect.time, 1, 0);
             tUserForDevice = nullptr;
+            {
+                std::lock_guard lock(*handler->mPlayerInputsLock);
+                for (auto& [u, value] : hidden) *u = value;
+            }
             note("account: slot account handle {} for controller {}", handle, controller);
             if (auto c = ll::service::getClientInstance()) dumpPlayers(c->getMinecraftGame());
             ll::thread::ClientThreadExecutor::getDefault().executeAfter(
