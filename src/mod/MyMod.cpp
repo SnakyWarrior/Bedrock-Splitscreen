@@ -3009,7 +3009,10 @@ static void openSettings(int who) {
         auto status     = sub == 0 ? "Player 1" : withPad.contains(controller) ? "Playing" : "No controller";
         // a square button at the end of the row: remove players 2-4, or take player 1's controller if they have one
         bool square = sub != 0 || firstPad;
-        items.push_back({Act::Swap, sub});
+        // an account is its own person: nobody takes its place and it takes nobody's (its sign-in stays with its
+        // controller, so swapping controllers would hand the account to someone else)
+        bool apart = sub != who && (accountOf(sub) || accountOf(who));
+        items.push_back({apart ? Act::Nothing : Act::Swap, sub});
         buttons.push_back(fmt::format("{}{}", square ? kRoomForSquare : "", name));
         pictures.push_back(withPad.contains(controller) ? badge(sub) : kNameTag);
         if (sub == who) { // "You", drawn on the row above
@@ -3217,7 +3220,8 @@ static void offerPicker(SubClientId owner, bool fresh) {
     // controller, and saved players who are not playing.
     std::vector<Choice> choices{{Kind::Keep, 0, owner}};
     for (auto& [sub, other] : clients)
-        if (sub != owner && other && !withPad.contains(other->getControllerId()))
+        if (sub != owner && other && !withPad.contains(other->getControllerId()) && !signedIn
+            && !account::own::controllerSignedIn(other->getControllerId())) // accounts are not taken over (see openSettings)
             choices.push_back({Kind::TakeOver, other->getControllerId(), sub});
     for (int sub = 1; sub <= 3; ++sub)
         if (!clients.contains(SubClientId(sub)) || (signedIn && SubClientId(sub) == owner)) choices.push_back({Kind::Offline, sub, SubClientId(sub)});
