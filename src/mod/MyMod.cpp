@@ -2847,7 +2847,7 @@ static void* splitLookDetour(void* self, void* out, std::string const* xuid, int
 // this, type, std::string const& playFabId -> PersonaCharacter&): whose characters the Dressing Room of player 2 uses.
 static ll::memory::FuncPtr gAddCharacterOrig = nullptr;
 static void* addCharacterDetour(void* self, int type, std::string const* pfid) {
-    note("persona: character of type {} for PlayFab id '{}' (from rva {:X})", type, pfid ? *pfid : "", uintptr_t(_ReturnAddress()) - gameBase());
+    note("persona: character of type {} for PlayFab id '{}' (from rva {:X})", type & 0xFF, pfid ? *pfid : "", uintptr_t(_ReturnAddress()) - gameBase());
     return reinterpret_cast<void* (*)(void*, int, std::string const*)>(gAddCharacterOrig)(self, type, pfid);
 }
 
@@ -3027,6 +3027,7 @@ static void freeFirstPad(IMinecraftGame& game, void* pad) {
 
 // Player pictures: P1-P4 (the same as their part of the screen) for players with a controller, else the name tag.
 static constexpr char const* kNameTag = "textures/items/name_tag";
+static constexpr char const* kXbox    = "textures/splitscreen/xbox"; // Microsoft account rows
 // The picture takes that player's own colour (the one the game gives them, e.g. on the locator bar), as the nearest of
 // 24 hues, or white when it has no colour.
 static std::string badge(int sub) {
@@ -3141,7 +3142,7 @@ static void openSettings(int who) {
         bool apart = sub != who && (accountOf(sub) || accountOf(who));
         items.push_back({apart ? Act::Nothing : Act::Swap, sub});
         buttons.push_back(fmt::format("{}{}", square ? kRoomForSquare : "", name));
-        pictures.push_back(withPad.contains(controller) ? badge(sub) : kNameTag);
+        pictures.push_back(withPad.contains(controller) ? badge(sub) : accountOf(sub) ? kXbox : kNameTag);
         if (sub == who) { // "You", drawn on the row above
             items.push_back({Act::Nothing, -1});
             buttons.push_back(square ? "[syou]" : "[you]");
@@ -3159,7 +3160,7 @@ static void openSettings(int who) {
     auto addRow = [&](Act act, int value, std::string const& name) { // someone not playing: this player switches to them
         items.push_back({act, value});
         buttons.push_back(name);
-        pictures.push_back(kNameTag);
+        pictures.push_back(act == Act::Account ? kXbox : kNameTag);
         items.push_back({Act::Nothing, -1});
         buttons.push_back("[tag:Not playing]");
         pictures.emplace_back();
@@ -3387,14 +3388,14 @@ static void offerPicker(SubClientId owner, bool fresh) {
                 toChoice.insert(toChoice.begin(), {int(choices.size()), -1});
                 choices.push_back({Kind::Account, i, owner});
                 buttons.insert(buttons.begin(), {saved[i].gamertag, "[tag:Not playing]"});
-                pictures.insert(pictures.begin(), {kNameTag, ""});
+                pictures.insert(pictures.begin(), {kXbox, ""});
             }
     }
     // "Login with Xbox": first in the list, names this controller's player after a Microsoft account's gamertag.
     toChoice.insert(toChoice.begin(), int(choices.size()));
     choices.push_back({Kind::LoginXbox, 0, owner});
     buttons.insert(buttons.begin(), tr("splitscreen.loginXbox"));
-    pictures.insert(pictures.begin(), kNameTag);
+    pictures.insert(pictures.begin(), kXbox);
     int const keep = int(std::find_if(choices.begin(), choices.end(), [](Choice const& c) { return c.kind == Kind::Keep; })
                          - choices.begin());
     if (choices.size() < 2) return;
