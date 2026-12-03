@@ -391,11 +391,18 @@ static std::string accountMsaId(uint64_t xuid) {
                        h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
 }
 
+static void testMainMenu(int mode); // research
 static void runTrigger(std::string const& cmd, int arg) {
     auto client = ll::service::getClientInstance();
     if (!client) return note("trigger {}: no client instance", cmd);
     auto& game = client->getMinecraftGame();
     if (cmd == "pads") dumpPlayers(game); // the same as F9
+    if (cmd == "menutest") testMainMenu(arg); // research: 0 own screens, 1 shared layer, 2 shared layer flushed
+    if (cmd == "popmain") { // research: closes the top screen of the shared layer
+        auto stack = client->getMainSceneStack().get().get();
+        note("trigger popmain: closing {}", stack->getScreenName());
+        stack->schedulePopScreen(1);
+    }
     if (cmd == "account2") accountTest(); // test: a second Xbox account for the free controller
     if (cmd == "span") spanMonitors(arg != 0);      // test: the game window over two screens
     if (cmd == "spany") gViewportFromTop = arg != 0; // test: which corner the viewports count from
@@ -472,7 +479,6 @@ static bool menuOpen(int sub) {
     return it != gMenus.end() && std::chrono::steady_clock::now() - it->second < std::chrono::minutes(1);
 }
 static void          startJoin(IMinecraftGame& game, int slot);
-static void          testMainMenu(); // research
 static void          freeFirstPad(IMinecraftGame& game, void* pad);
 static void restoreFirstController(IMinecraftGame& game);
 static void*         firstPlayerPad();
@@ -963,7 +969,7 @@ static void pollTrigger() {
     f9WasDown = f9;
     static bool f10WasDown = false; // research: F10 shows a test menu on the screen layer shared by every player
     bool        f10        = (GetAsyncKeyState(VK_F10) & 0x8000) && pid == GetCurrentProcessId();
-    if (f10 && !f10WasDown && client && gInWorld) testMainMenu();
+    if (f10 && !f10WasDown && client && gInWorld) testMainMenu(1);
     f10WasDown = f10;
     if (++tick % 20 == 0 && client) checkControllers(client->getMinecraftGame()); // once a second
     auto path = MyMod::getInstance().getSelf().getModDir() / "trigger.txt";
@@ -3313,6 +3319,7 @@ static void showMenu(
 // one player's own. The form is sent to player 1 as usual; when the game pushes its screen onto player 1's own stack,
 // the push goes to the main stack instead (SceneStack::pushScreen, hooked through the vtable).
 static std::atomic<std::chrono::steady_clock::time_point::rep> gFormToMain{0};
+static std::atomic<int>                                         gFormFlush{-1}; // -1: as the game asks
 static ll::memory::FuncPtr                                     gPushScreenOrig = nullptr;
 static void pushScreenDetour(ISceneStack* self, std::shared_ptr<AbstractScene>* scene, bool flush) {
     using Fn  = void (*)(ISceneStack*, std::shared_ptr<AbstractScene>*, bool);
@@ -3325,12 +3332,14 @@ static void pushScreenDetour(ISceneStack* self, std::shared_ptr<AbstractScene>* 
             note("menu test: form screen pushed on stack {} goes to the main stack {} (client stack {})", (void*)self, (void*)main,
                  (void*)client->getClientSceneStack().get().get());
             gFormToMain = 0;
+            if (gFormFlush >= 0) flush = gFormFlush != 0;
             if (main != self) return reinterpret_cast<Fn>(gPushScreenOrig)(main, scene, flush);
         }
     }
     reinterpret_cast<Fn>(gPushScreenOrig)(self, scene, flush);
 }
-static void testMainMenu() {
+// mode 0: on player 1's own screens as usual; 1: on the shared layer; 2: on the shared layer, flushed at once
+static void testMainMenu(int mode) {
     auto client = ll::service::getClientInstance();
     if (!client) return;
     if (!gPushScreenOrig) {
@@ -3341,7 +3350,9 @@ static void testMainMenu() {
     }
     for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
         if (c) note("menu test: player {} main stack {} client stack {}", int(sub) + 1, (void*)c->getMainSceneStack().get().get(), (void*)c->getClientSceneStack().get().get());
-    gFormToMain = std::chrono::steady_clock::now().time_since_epoch().count();
+    gMenus.erase(0);
+    gFormFlush  = mode == 2 ? 1 : -1;
+    gFormToMain = mode == 0 ? 0 : std::chrono::steady_clock::now().time_since_epoch().count();
     showMenu(SubClientId(0), "Test menu: which controller moves this?", {"First", "Second", "Third"}, {}, [](int pick) {
         note("menu test: picked {}", pick);
     }, "Test");
