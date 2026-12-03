@@ -2742,11 +2742,12 @@ static void* localNameDetour(void* out, void* name, uint64_t sub, uint64_t d) {
 // the same for everyone on a split-screen slot: an account that joined on slot 1 was given saved local player 1's
 // character. Account players get a SelfSignedId of their own (from their xuid, stable across sessions).
 // rva 4C9400 in 1.26.60 builds the client data; its 4th argument is the SelfSignedId (std::string const&), and it has
-// 24 arguments in all.
+// 26 arguments in all (stack reads up to [rbp+0x238]); 32 are passed on, the extra ones are harmless.
 using U = uint64_t;
 static ll::memory::FuncPtr gClientDataOrig = nullptr;
 static U clientDataDetour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, U a10, U a11, U a12, U a13, U a14, U a15, U a16,
-                          U a17, U a18, U a19, U a20, U a21, U a22, U a23, U a24) {
+                          U a17, U a18, U a19, U a20, U a21, U a22, U a23, U a24, U a25, U a26, U a27, U a28, U a29, U a30, U a31,
+                          U a32) {
     std::string mine;
     {
         std::lock_guard lock(gSelfIdLock);
@@ -2755,9 +2756,10 @@ static U clientDataDetour(U a1, U a2, U a3, U a4, U a5, U a6, U a7, U a8, U a9, 
     auto* original = a4 ? reinterpret_cast<std::string const*>(a4) : nullptr;
     note("login: client data with SelfSignedId {}{}", original ? *original : "?", mine.empty() ? "" : fmt::format(" -> {} (account)", mine));
     if (!mine.empty()) a4 = reinterpret_cast<U>(&mine);
-    return reinterpret_cast<U (*)(U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U)>(gClientDataOrig)(
-        a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24
-    );
+    return reinterpret_cast<U (*)(U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U, U)>(
+        gClientDataOrig
+    )(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28,
+      a29, a30, a31, a32);
 }
 
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
