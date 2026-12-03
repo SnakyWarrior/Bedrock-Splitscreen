@@ -2853,9 +2853,24 @@ static void* addCharacterDetour(void* self, int type, std::string const* pfid) {
 
 // research: who makes a persona for an empty PlayFab id (PersonaRepository vtable +0x100, 1.26.60 rva 25C4670:
 // this, out, profile type, appearance, std::string const& playFabId, callback).
-static ll::memory::FuncPtr gCreatePersonaOrig = nullptr;
+static ll::memory::FuncPtr gCreatePersonaOrig = nullptr, gPersonaOnUserOrig = nullptr;
+static std::string callers() { // research: the game's return addresses on this thread's stack
+    void* frames[12];
+    auto  n   = RtlCaptureStackBackTrace(1, 12, frames, nullptr);
+    auto  out = std::string{};
+    for (USHORT i = 0; i < n; ++i) {
+        auto a = uintptr_t(frames[i]);
+        if (a > gameBase() && a < gameBase() + 0x20000000) out += fmt::format(" {:X}", a - gameBase());
+    }
+    return out;
+}
+// research: PersonaRepository vtable +0xE8 (1.26.60 rva 25C3400): createPersonaOnUser, same arguments.
+static void* personaOnUserDetour(void* self, void* out, int type, void* look, std::string const* pfid, void* callback) {
+    note("persona: createPersonaOnUser type {} PlayFab id '{}' from{}", type & 0xFF, pfid ? *pfid : "", callers());
+    return reinterpret_cast<void* (*)(void*, void*, int, void*, std::string const*, void*)>(gPersonaOnUserOrig)(self, out, type, look, pfid, callback);
+}
 static void* createPersonaDetour(void* self, void* out, int type, void* look, std::string const* pfid, void* callback) {
-    note("persona: createPersona type {} PlayFab id '{}' (from rva {:X})", type & 0xFF, pfid ? *pfid : "", uintptr_t(_ReturnAddress()) - gameBase());
+    if (!pfid || !pfid->empty()) note("persona: createPersona type {} PlayFab id '{}' from{}", type & 0xFF, pfid ? *pfid : "", callers());
     return reinterpret_cast<void* (*)(void*, void*, int, void*, std::string const*, void*)>(gCreatePersonaOrig)(self, out, type, look, pfid, callback);
 }
 
@@ -3745,6 +3760,8 @@ bool MyMod::enable() {
                      &gAddCharacterOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C4670), reinterpret_cast<ll::memory::FuncPtr>(&createPersonaDetour),
                      &gCreatePersonaOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C3400), reinterpret_cast<ll::memory::FuncPtr>(&personaOnUserDetour),
+                     &gPersonaOnUserOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
