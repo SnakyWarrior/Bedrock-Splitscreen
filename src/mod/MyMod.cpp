@@ -2953,6 +2953,21 @@ static std::string* playFabIdDetour(void* self, std::string* out) {
     return r;
 }
 
+// A split-screen player's PersonaClient starts with only its split-screen look (1.26.60 rva 25AC1C0, this); player 1's
+// loads its 5 Dressing Room profiles from the persona service (PersonaClient::_runSync, rva 25ACEE0: this, source;
+// 2 = Service). An account player's does the same, with its account's PlayFab id and sign-in (see playFabIdDetour).
+static ll::memory::FuncPtr gPersonaInitOrig = nullptr;
+static void* personaInitDetour(void* self, void* a, void* b, void* c) {
+    auto r          = reinterpret_cast<void* (*)(void*, void*, void*, void*)>(gPersonaInitOrig)(self, a, b, c);
+    int  controller = *reinterpret_cast<int const*>(reinterpret_cast<uintptr_t>(self) + 0x228);
+    if (auto account = account::own::accountOfController(controller); account && !account->pfid.empty() && !account->mcToken.empty()) {
+        note("persona: controller {} loads the Dressing Room profiles of {}", controller, account->gamertag);
+        account::own::lendPersonaAuth(account->mcToken);
+        reinterpret_cast<void (*)(void*, int)>(gameBase() + 0x25ACEE0)(self, 2);
+    }
+    return r;
+}
+
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
 // window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
@@ -3843,6 +3858,8 @@ bool MyMod::enable() {
                      &gPersonaOnUserOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25ADCB0), reinterpret_cast<ll::memory::FuncPtr>(&playFabIdDetour),
                      &gPlayFabIdOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25AC1C0), reinterpret_cast<ll::memory::FuncPtr>(&personaInitDetour),
+                     &gPersonaInitOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
