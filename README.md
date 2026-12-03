@@ -8,7 +8,7 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 
 <p align="center"><a href="https://www.patreon.com/PantelisKonstantinidis"><img src="https://img.shields.io/badge/Support%20on-Patreon-F96854?logo=patreon&logoColor=white" alt="Support on Patreon"></a></p>
 
-![Two players in split-screen on PC](docs/screenshot.png)
+![Four players in split-screen on PC](docs/screenshot.webp)
 
 ## Features
 
