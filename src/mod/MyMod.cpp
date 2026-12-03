@@ -1560,6 +1560,11 @@ int slotsPlaying() {
     std::lock_guard lock(gSlotSubLock);
     return int(gSlotForController.size());
 }
+std::shared_ptr<SlotAccount> accountOfController(int controller) {
+    std::lock_guard lock(gSlotSubLock);
+    auto            it = gSlotForController.find(controller);
+    return it == gSlotForController.end() ? nullptr : it->second;
+}
 bool controllerSignedIn(int controller) {
     std::lock_guard lock(gSlotSubLock);
     return gSlotForController.contains(controller);
@@ -2561,7 +2566,9 @@ static Player* serverPlayer(SubClientId sub) {
 // Both are logged to see why a controller with a slot account does not get a player.
 static ll::memory::FuncPtr gUmNeedsOrig = nullptr, gUmSignInOrig = nullptr, gUm28Orig = nullptr, gUm130Orig = nullptr;
 // tryGetIdForNewSubClient (rva 876D80) needs +0x28(controller) true and +0x130(controller) false
+static std::atomic_int gAskedController = -1; // the controller the game last checked for a join
 static uint64_t um28Detour(void* self, uint64_t controller, uint64_t c, uint64_t d) {
+    gAskedController = int(controller);
     auto r = reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUm28Orig)(self, controller, c, d);
     // A controller signed in with its own account may always join again (after Save & Exit its player had left, and
     // the game only lets the one controller it last allowed join).
@@ -2656,7 +2663,16 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
                 auto key = account::own::jstr(json, "cpk");
                 auto own = key.empty() ? std::string{} : account::own::slotMultiplayerToken(slot, key);
                 if (!own.empty()) {
-                    note("login: player {} enters as {}, claims {}", int(self->getClientSubId()) + 1, slot->gamertag, claims(own));
+                    auto mine = claims(own);
+                    note("login: player {} enters as {}, claims {}", int(self->getClientSubId()) + 1, slot->gamertag, mine);
+                    // The world drops the whole connection (ClientDisconnection-90 / "Block") for a token used within the
+                    // second it was issued in: wait until a full second has passed since its "iat".
+                    if (auto at = mine.find("\"iat\":"); at != std::string::npos) {
+                        auto issued = std::chrono::system_clock::time_point(std::chrono::seconds(std::strtoll(mine.c_str() + at + 6, nullptr, 10)));
+                        auto ready  = issued + std::chrono::milliseconds(1500);
+                        if (auto now = std::chrono::system_clock::now(); now < ready && ready - now < std::chrono::seconds(5))
+                            std::this_thread::sleep_for(ready - now);
+                    }
                     token->mValue = own;
                     nameLocalPlayer(self->getControllerId(), slot->gamertag, 0);
                 }
@@ -2686,6 +2702,20 @@ static void nameLocalPlayer(int controller, std::string gamertag, int tries) {
         },
         std::chrono::milliseconds(500)
     );
+}
+
+// The game names split-screen players after player 1 (rva 4EFD20 in 1.26.60: out, gamertag, sub id 1-3 -> "SnakyWarrior (1)",
+// the gamertag cut to 12 characters): a controller signed in with its own account gets that account's gamertag.
+static ll::memory::FuncPtr gLocalNameOrig = nullptr;
+static void* localNameDetour(void* out, void* name, uint64_t sub, uint64_t d) {
+    auto r = reinterpret_cast<void* (*)(void*, void*, uint64_t, uint64_t)>(gLocalNameOrig)(out, name, sub, d);
+    if (uint8_t(sub) >= 1 && uint8_t(sub) <= 3) {
+        if (auto slot = account::own::accountOfController(gAskedController)) {
+            note("account: player {} is shown as {} instead of {}", int(uint8_t(sub)) + 1, slot->gamertag, *static_cast<std::string*>(out));
+            *static_cast<std::string*>(out) = slot->gamertag;
+        }
+    }
+    return r;
 }
 
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
@@ -3485,6 +3515,8 @@ bool MyMod::enable() {
     }
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x659CA50), reinterpret_cast<ll::memory::FuncPtr>(&startWorldDetour),
                      &gStartWorldOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4EFD20), reinterpret_cast<ll::memory::FuncPtr>(&localNameDetour),
+                     &gLocalNameOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
