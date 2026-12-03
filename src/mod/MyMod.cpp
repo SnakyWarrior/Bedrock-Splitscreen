@@ -3329,9 +3329,9 @@ static void pushScreenDetour(ISceneStack* self, std::shared_ptr<AbstractScene>* 
         auto name   = (*scene)->getScreenName();
         auto client = ll::service::getClientInstance();
         if (client && name.find("third_party_server_screen") != std::string::npos) {
-            ISceneStack* main = &client->getMainSceneStack();
+            ISceneStack* main = client->getMainSceneStack().get().get();
             note("menu test: form screen pushed on stack {} goes to the main stack {} (client stack {})", (void*)self, (void*)main,
-                 (void*)&client->getClientSceneStack());
+                 (void*)client->getClientSceneStack().get().get());
             gFormToMain = 0;
             if (main != self) return reinterpret_cast<Fn>(gPushScreenOrig)(main, scene, flush);
         }
@@ -3344,14 +3344,14 @@ static void testMainMenu() {
     if (!gPushScreenOrig) {
         auto mfp   = &ISceneStack::pushScreen;
         int  slot  = vtableSlot(*reinterpret_cast<void**>(&mfp));
-        auto vt    = *reinterpret_cast<void***>(&client->getClientSceneStack());
+        auto vt    = *reinterpret_cast<void***>(client->getClientSceneStack().get().get());
         note("menu test: pushScreen is vtable slot {}", slot);
         if (slot < 0) return;
         ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(vt[slot]), reinterpret_cast<ll::memory::FuncPtr>(&pushScreenDetour),
                          &gPushScreenOrig, ll::memory::HookPriority::Normal);
     }
     for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
-        if (c) note("menu test: player {} main stack {} client stack {}", int(sub) + 1, (void*)&c->getMainSceneStack(), (void*)&c->getClientSceneStack());
+        if (c) note("menu test: player {} main stack {} client stack {}", int(sub) + 1, (void*)c->getMainSceneStack().get().get(), (void*)c->getClientSceneStack().get().get());
     gFormToMain = std::chrono::steady_clock::now().time_since_epoch().count();
     showMenu(SubClientId(0), "Test menu: which controller moves this?", {"First", "Second", "Third"}, {}, [](int pick) {
         note("menu test: picked {}", pick);
