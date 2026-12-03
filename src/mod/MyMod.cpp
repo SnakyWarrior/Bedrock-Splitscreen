@@ -72,6 +72,7 @@
 #include "mc/deps/core/math/Color.h"
 #include "mc/network/LoopbackPacketSender.h"
 #include "mc/network/ServerNetworkHandler.h"
+#include "mc/server/ServerPlayer.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/packet/TextPacket.h"
 #include "mc/world/level/GameType.h"
@@ -3313,15 +3314,6 @@ static void showMenu(
 // the push goes to the main stack instead (SceneStack::pushScreen, hooked through the vtable).
 static std::atomic<std::chrono::steady_clock::time_point::rep> gFormToMain{0};
 static ll::memory::FuncPtr                                     gPushScreenOrig = nullptr;
-static int vtableSlot(void* thunk) { // MSVC "vcall" thunk of a virtual member function pointer: mov rax,[rcx]; jmp [rax+off]
-    auto p = static_cast<uint8_t*>(thunk);
-    if (p[0] == 0xE9) p += 5 + *reinterpret_cast<int32_t*>(p + 1);
-    if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x01 && p[3] == 0xFF) {
-        if (p[4] == 0x60) return p[5] / 8;
-        if (p[4] == 0xA0) return *reinterpret_cast<int32_t*>(p + 5) / 8;
-    }
-    return -1;
-}
 static void pushScreenDetour(ISceneStack* self, std::shared_ptr<AbstractScene>* scene, bool flush) {
     using Fn  = void (*)(ISceneStack*, std::shared_ptr<AbstractScene>*, bool);
     auto when = gFormToMain.load();
@@ -3342,13 +3334,10 @@ static void testMainMenu() {
     auto client = ll::service::getClientInstance();
     if (!client) return;
     if (!gPushScreenOrig) {
-        auto mfp   = &ISceneStack::pushScreen;
-        int  slot  = vtableSlot(*reinterpret_cast<void**>(&mfp));
-        auto vt    = *reinterpret_cast<void***>(client->getClientSceneStack().get().get());
-        note("menu test: pushScreen is vtable slot {}", slot);
-        if (slot < 0) return;
-        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(vt[slot]), reinterpret_cast<ll::memory::FuncPtr>(&pushScreenDetour),
-                         &gPushScreenOrig, ll::memory::HookPriority::Normal);
+        auto slot = findSlot(client->getClientSceneStack().get().get(), &ISceneStack::pushScreen, "ISceneStack::pushScreen");
+        if (!slot) return;
+        ll::memory::hook(*slot, reinterpret_cast<ll::memory::FuncPtr>(&pushScreenDetour), &gPushScreenOrig, ll::memory::HookPriority::Normal);
+        note("menu test: pushScreen hooked");
     }
     for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
         if (c) note("menu test: player {} main stack {} client stack {}", int(sub) + 1, (void*)c->getMainSceneStack().get().get(), (void*)c->getClientSceneStack().get().get());
@@ -3865,8 +3854,9 @@ static void startJoin(IMinecraftGame& game, int slot) {
     // A player the game dropped as it joined can stay in the world without a screen; the world then turns away every
     // new player with its id (ServerIdConflict). It is sent away first.
     if (auto stale = serverPlayer(SubClientId(sub))) {
-        note("picker: player {} is still in the world without a screen: sent away before joining", sub + 1);
-        stale->disconnect("");
+        // it has no client left to answer a disconnect, so it is removed the way a player who left is
+        note("picker: player {} is still in the world without a screen: removed before joining", sub + 1);
+        if (auto handler = ll::service::getServerNetworkHandler()) handler->_onPlayerLeft(static_cast<ServerPlayer*>(stale), true);
         ll::thread::ClientThreadExecutor::getDefault().executeAfter(
             [slot, sub] {
                 if (auto c = ll::service::getClientInstance()) joinAs(c->getMinecraftGame(), slot, sub);
