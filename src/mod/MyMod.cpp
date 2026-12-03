@@ -1867,6 +1867,8 @@ void lendPersonaAuth(std::string const& header) {
 static ll::memory::FuncPtr gRefreshInventoryOrig = nullptr, gEntRefreshOrig = nullptr, gSessionChangedOrig = nullptr;
 static std::atomic<void*>  gEntitlements{nullptr}, gEntService{nullptr};
 static std::atomic<bool>   gForceRefetch{false};
+// A forced fetch asks for the whole inventory (no version), not the changes since player 1's last one.
+std::atomic<bool> gFullFetch{false};
 static bool sessionChangedDetour(void* self) {
     if (gForceRefetch.exchange(false)) return true;
     return reinterpret_cast<bool (*)(void*)>(gSessionChangedOrig)(self);
@@ -1894,6 +1896,7 @@ static void refreshInventory() {
         auto self = gEntitlements.load();
         if (!self || !gRefreshInventoryOrig) return note("purchases: can't be read again yet");
         gForceRefetch = true;
+        gFullFetch    = true;
         // shortcut: the returned Async<void> (a shared state) is left alive too
         auto out = new std::array<uint64_t, 4>{};
         reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out->data());
@@ -3059,7 +3062,9 @@ static void* inventoryStepDetour(void* a, void* b, std::string* text) {
 // shared_ptr<ISessionAuthService const>, SharedAsync<Url>, std::string const&).
 static ll::memory::FuncPtr gRefreshEntOrig = nullptr;
 static void* refreshEntDetour(void* self, void* out, void* auth, void* url, std::string const* text) {
-    note("purchases: refreshEntitlements {} text '{}' from{}", self, text ? *text : "", callers());
+    note("purchases: refreshEntitlements {} version '{}' from{}", self, text ? *text : "", callers());
+    static std::string const whole;
+    if (account::own::gFullFetch.exchange(false)) text = &whole;
     return reinterpret_cast<void* (*)(void*, void*, void*, void*, std::string const*)>(gRefreshEntOrig)(self, out, auth, url, text);
 }
 static void* balanceStepDetour(void* a, void* b, std::string* text) {
