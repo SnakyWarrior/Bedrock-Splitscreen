@@ -89,17 +89,17 @@ jobs:
 
       # lip and the mod folder both expect manifest.json at the zip root; the .pdb is only for debugging
       - run: |
-          cp CHANGELOG.md LICENSE README.md artifact/${{ github.event.repository.name }}/
-          rm -f artifact/${{ github.event.repository.name }}/*.pdb
+          cp CHANGELOG.md LICENSE README.md artifact/SplitScreenMod/
+          rm -f artifact/SplitScreenMod/*.pdb
 
       - run: |
-          zip -r ../../${{ github.event.repository.name }}-${{ matrix.target_type }}-windows-x64.zip *
+          zip -r ../../SplitScreenMod-${{ matrix.target_type }}-windows-x64.zip *
           # the same package for LeviLauncher's "Import .mcmod" button
-          cp ../../${{ github.event.repository.name }}-${{ matrix.target_type }}-windows-x64.zip ../../${{ github.event.repository.name }}.mcmod
-        working-directory: artifact/${{ github.event.repository.name }}
+          cp ../../SplitScreenMod-${{ matrix.target_type }}-windows-x64.zip ../../SplitScreenMod.mcmod
+        working-directory: artifact/SplitScreenMod
 
       - uses: softprops/action-gh-release@v3
         with:
           files: |
-            ${{ github.event.repository.name }}-${{ matrix.target_type }}-windows-x64.zip
-            ${{ github.event.repository.name }}.mcmod
+            SplitScreenMod-${{ matrix.target_type }}-windows-x64.zip
+            SplitScreenMod.mcmod
