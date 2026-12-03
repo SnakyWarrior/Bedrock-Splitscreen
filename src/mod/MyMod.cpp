@@ -2802,6 +2802,20 @@ static void* localNameDetour(void* out, void* name, uint64_t sub, uint64_t d) {
     return r;
 }
 
+// research: the persona repository keeps split-screen players' appearances (splitscreen_appearance.json) by xuid,
+// else by split-screen id (1.26.60: PersonaRepository vtable +0x190 createSplitscreenUser, +0x198 getSplitscreenAppearance).
+static ll::memory::FuncPtr gSplitUserOrig = nullptr, gSplitLookOrig = nullptr;
+static void splitUserDetour(void* self, std::string* xuid, int id, void* json) {
+    note("persona: createSplitscreenUser xuid '{}' id {} (from rva {:X})", xuid ? *xuid : "", id,
+         uintptr_t(_ReturnAddress()) - gameBase());
+    reinterpret_cast<void (*)(void*, std::string*, int, void*)>(gSplitUserOrig)(self, xuid, id, json);
+}
+static void* splitLookDetour(void* self, void* out, std::string const* xuid, int id) {
+    note("persona: getSplitscreenAppearance xuid '{}' controller {} (from rva {:X})", xuid ? *xuid : "", id,
+         uintptr_t(_ReturnAddress()) - gameBase());
+    return reinterpret_cast<void* (*)(void*, void*, std::string const*, int)>(gSplitLookOrig)(self, out, xuid, id);
+}
+
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
 // window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
@@ -3676,6 +3690,10 @@ bool MyMod::enable() {
                      &gIdWalkOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4EFD20), reinterpret_cast<ll::memory::FuncPtr>(&localNameDetour),
                      &gLocalNameOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C5AD0), reinterpret_cast<ll::memory::FuncPtr>(&splitUserDetour),
+                     &gSplitUserOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C5CC0), reinterpret_cast<ll::memory::FuncPtr>(&splitLookDetour),
+                     &gSplitLookOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
