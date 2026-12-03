@@ -80,6 +80,7 @@
 #include "mc/client/gui/ViewRequest.h"
 #include "mc/deps/core/string/StringHash.h"
 #include "mc/client/gui/screens/interfaces/ISceneStack.h"
+#include "mc/client/gui/screens/AbstractScene.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/Level.h"
 #include "ll/api/form/SimpleForm.h"
@@ -470,6 +471,7 @@ static bool menuOpen(int sub) {
     return it != gMenus.end() && std::chrono::steady_clock::now() - it->second < std::chrono::minutes(1);
 }
 static void          startJoin(IMinecraftGame& game, int slot);
+static void          testMainMenu(); // research
 static void          freeFirstPad(IMinecraftGame& game, void* pad);
 static void restoreFirstController(IMinecraftGame& game);
 static void*         firstPlayerPad();
@@ -958,6 +960,10 @@ static void pollTrigger() {
     bool        f9        = (GetAsyncKeyState(VK_F9) & 0x8000) && pid == GetCurrentProcessId();
     if (f9 && !f9WasDown && client) dumpPlayers(client->getMinecraftGame());
     f9WasDown = f9;
+    static bool f10WasDown = false; // research: F10 shows a test menu on the screen layer shared by every player
+    bool        f10        = (GetAsyncKeyState(VK_F10) & 0x8000) && pid == GetCurrentProcessId();
+    if (f10 && !f10WasDown && client && gInWorld) testMainMenu();
+    f10WasDown = f10;
     if (++tick % 20 == 0 && client) checkControllers(client->getMinecraftGame()); // once a second
     auto path = MyMod::getInstance().getSelf().getModDir() / "trigger.txt";
     if (std::filesystem::exists(path)) {
@@ -3301,6 +3307,56 @@ static void showMenu(
     });
 }
 
+
+// Research: a menu on the screen layer every player shares (the "main" scene stack, where the toasts are) instead of
+// one player's own. The form is sent to player 1 as usual; when the game pushes its screen onto player 1's own stack,
+// the push goes to the main stack instead (SceneStack::pushScreen, hooked through the vtable).
+static std::atomic<std::chrono::steady_clock::time_point::rep> gFormToMain{0};
+static ll::memory::FuncPtr                                     gPushScreenOrig = nullptr;
+static int vtableSlot(void* thunk) { // MSVC "vcall" thunk of a virtual member function pointer: mov rax,[rcx]; jmp [rax+off]
+    auto p = static_cast<uint8_t*>(thunk);
+    if (p[0] == 0xE9) p += 5 + *reinterpret_cast<int32_t*>(p + 1);
+    if (p[0] == 0x48 && p[1] == 0x8B && p[2] == 0x01 && p[3] == 0xFF) {
+        if (p[4] == 0x60) return p[5] / 8;
+        if (p[4] == 0xA0) return *reinterpret_cast<int32_t*>(p + 5) / 8;
+    }
+    return -1;
+}
+static void pushScreenDetour(ISceneStack* self, std::shared_ptr<AbstractScene>* scene, bool flush) {
+    using Fn  = void (*)(ISceneStack*, std::shared_ptr<AbstractScene>*, bool);
+    auto when = gFormToMain.load();
+    if (when && scene && *scene && std::chrono::steady_clock::now().time_since_epoch().count() - when < 10'000'000'000ll) {
+        auto name   = (*scene)->getScreenName();
+        auto client = ll::service::getClientInstance();
+        if (client && name.find("third_party_server_screen") != std::string::npos) {
+            ISceneStack* main = &client->getMainSceneStack();
+            note("menu test: form screen pushed on stack {} goes to the main stack {} (client stack {})", (void*)self, (void*)main,
+                 (void*)&client->getClientSceneStack());
+            gFormToMain = 0;
+            if (main != self) return reinterpret_cast<Fn>(gPushScreenOrig)(main, scene, flush);
+        }
+    }
+    reinterpret_cast<Fn>(gPushScreenOrig)(self, scene, flush);
+}
+static void testMainMenu() {
+    auto client = ll::service::getClientInstance();
+    if (!client) return;
+    if (!gPushScreenOrig) {
+        auto mfp   = &ISceneStack::pushScreen;
+        int  slot  = vtableSlot(*reinterpret_cast<void**>(&mfp));
+        auto vt    = *reinterpret_cast<void***>(&client->getClientSceneStack());
+        note("menu test: pushScreen is vtable slot {}", slot);
+        if (slot < 0) return;
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(vt[slot]), reinterpret_cast<ll::memory::FuncPtr>(&pushScreenDetour),
+                         &gPushScreenOrig, ll::memory::HookPriority::Normal);
+    }
+    for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+        if (c) note("menu test: player {} main stack {} client stack {}", int(sub) + 1, (void*)&c->getMainSceneStack(), (void*)&c->getClientSceneStack());
+    gFormToMain = std::chrono::steady_clock::now().time_since_epoch().count();
+    showMenu(SubClientId(0), "Test menu: which controller moves this?", {"First", "Second", "Third"}, {}, [](int pick) {
+        note("menu test: picked {}", pick);
+    }, "Test");
+}
 
 // Player 1 goes back to keyboard and mouse; the controller gets a slot of its own and waits for start to be pressed,
 // then asks who it is for. The game's "connect your controller" screen for player 1 is closed again.
