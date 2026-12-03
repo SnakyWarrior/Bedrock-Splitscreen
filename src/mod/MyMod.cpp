@@ -348,6 +348,7 @@ static void accountTest();
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
 static void signInController(SubClientId owner, int controller, int saved);
 static void* firstPlayerPad();
+static void  nameLocalPlayer(int controller, std::string gamertag, int tries);
 namespace account::own { int slotsPlaying(); bool controllerSignedIn(int controller); }
 static void  freeFirstPad(IMinecraftGame& game, void* pad);
 static std::atomic_bool gViewportFromTop = true;
@@ -1134,12 +1135,12 @@ static std::string urlDecode(std::string const& in) {
 
 // One HTTPS POST. Returns the status (0 when the request failed) and the body.
 static std::pair<int, std::string> post(std::wstring const& host, std::wstring const& path, std::string const& body, bool json,
-                                        std::wstring const& extraHeaders = L"") {
+                                        std::wstring const& extraHeaders = L"", wchar_t const* verb = L"POST") {
     std::pair<int, std::string> result{0, {}};
     HINTERNET                   session = WinHttpOpen(L"SplitScreenMod", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
     if (!session) return result;
     if (HINTERNET connection = WinHttpConnect(session, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0)) {
-        if (HINTERNET request = WinHttpOpenRequest(connection, L"POST", path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE)) {
+        if (HINTERNET request = WinHttpOpenRequest(connection, verb, path.c_str(), nullptr, nullptr, nullptr, WINHTTP_FLAG_SECURE)) {
             std::wstring headers = json ? L"Content-Type: application/json\r\nAccept: application/json\r\nx-xbl-contract-version: 1"
                                         : L"Content-Type: application/x-www-form-urlencoded";
             if (!extraHeaders.empty()) headers += L"\r\n" + extraHeaders;
@@ -1622,6 +1623,12 @@ static std::string slotMinecraftSession(std::shared_ptr<SlotAccount> const& slot
     note("account: Minecraft services session of {}: HTTP {}{}", slot->gamertag, status, header.empty() ? fmt::format(", answer {}", body.substr(0, 300)) : "");
     if (status != 200 || header.empty()) return {};
     slot->mcToken = header;
+    { // research: the account's Dressing Room appearance, to give its player its own skin
+        std::wstring auth = L"Authorization: ";
+        for (char ch : header) auth += wchar_t(static_cast<unsigned char>(ch));
+        auto [st, look] = post(L"persona-secondary.franchise.minecraft-services.net", L"/api/v1.0/appearance/active", "", true, auth, L"GET");
+        note("account: appearance of {}: HTTP {}, {} bytes: {}", slot->gamertag, st, look.size(), look.substr(0, 3000));
+    }
     return header;
 }
 // A multiplayer token of the slot account for the joining player's public key ("cpk" of the token the game made).
@@ -2651,11 +2658,34 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
                 if (!own.empty()) {
                     note("login: player {} enters as {}, claims {}", int(self->getClientSubId()) + 1, slot->gamertag, claims(own));
                     token->mValue = own;
+                    nameLocalPlayer(self->getControllerId(), slot->gamertag, 0);
                 }
             }
         }
     }
     reinterpret_cast<void (*)(ClientInstance*, PlayerAuthenticationType, RawGameServerToken*)>(gStartWorldOrig)(self, authType, token);
+}
+
+// The client's own copy of a signed-in player keeps the stand-in's name ("SnakyWarrior (1)", shown in the corner of
+// its part of the screen): it gets the account's gamertag once it exists.
+static void nameLocalPlayer(int controller, std::string gamertag, int tries) {
+    ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+        [=] {
+            auto c = ll::service::getClientInstance();
+            if (!c) return;
+            for (auto& [sub, client] : c->getMinecraftGame().getClientInstanceMap())
+                if (client && client->getControllerId() == controller && client->getLocalPlayer()) {
+                    auto* player = client->getLocalPlayer();
+                    note("account: player {} is called '{}' / tag '{}' here: renamed {}", int(sub) + 1, player->getRealName(),
+                         player->getNameTag(), gamertag);
+                    player->setName(gamertag);
+                    player->setNameTag(gamertag);
+                    return;
+                }
+            if (tries < 40) nameLocalPlayer(controller, gamertag, tries + 1);
+        },
+        std::chrono::milliseconds(500)
+    );
 }
 
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
