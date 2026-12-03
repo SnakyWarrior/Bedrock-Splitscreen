@@ -923,7 +923,12 @@ static void pollTrigger() {
         refreshSettings(state);
     }
     static std::string lastScreen; // logged so the pause check can be fixed if the game renames its screens
-    if (auto top = client ? client->getTopScreenName() : std::string(); top != lastScreen) note("screen: {}", lastScreen = top);
+    if (auto top = client ? client->getTopScreenName() : std::string(); top != lastScreen) {
+        note("screen: {}", lastScreen = top);
+        if (top.find("DressingRoom") == std::string::npos && top.find("character_creator") == std::string::npos
+            && top.find("persona") == std::string::npos)
+            account::own::setDressingOwner("");
+    }
     static bool f9WasDown = false; // F9 writes the controller table to the log (edge-detected)
     bool        f9        = (GetAsyncKeyState(VK_F9) & 0x8000) && pid == GetCurrentProcessId();
     if (f9 && !f9WasDown && client) dumpPlayers(client->getMinecraftGame());
@@ -1852,10 +1857,45 @@ void lendPersonaAuth(std::string const& header) {
 }
 // The Dressing Room opened last: the game makes its editing copies (profile type 10) for that player's PlayFab id.
 // Its saves (PUT /appearance) go with that player's sign-in. shortcut: one Dressing Room at a time.
+// The purchases (skins, Character Creator items, emotes, capes) the game unlocks come from one inventory, player 1's,
+// read by EntitlementManager::_refreshInventory (1.26.60 rva 633F8C0: this, Bedrock::Threading::Async<void>* out).
+// While an account player's Dressing Room is open the inventory is read with that account's sign-in, and read again
+// as player 1's when it closes.
+static ll::memory::FuncPtr gRefreshInventoryOrig = nullptr;
+static std::atomic<void*>  gEntitlements{nullptr};
+static void* refreshInventoryDetour(void* self, void* out) {
+    gEntitlements = self;
+    return reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out);
+}
+static bool accountPfid(std::string const& pfid) {
+    std::lock_guard lock(gSlotSubLock);
+    for (auto& [controller, account] : gSlotForController)
+        if (account && account->pfid == pfid) return true;
+    return false;
+}
+static void refreshInventory() {
+    ll::thread::ClientThreadExecutor::getDefault().execute([] {
+        auto self = gEntitlements.load();
+        if (!self || !gRefreshInventoryOrig) return note("persona: the purchases can't be read again yet");
+        // shortcut: the returned Async<void> (a shared state) is left alive, a few bytes per Dressing Room visit
+        auto out = new std::array<uint64_t, 4>{};
+        reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out->data());
+    });
+}
 void setDressingOwner(std::string const& pfid) {
-    std::lock_guard lock(gLendLock);
-    if (gDressingOwner != pfid) note("persona: the Dressing Room is now PlayFab id {}'s", pfid);
-    gDressingOwner = pfid;
+    bool before, after;
+    {
+        std::lock_guard lock(gLendLock);
+        if (gDressingOwner == pfid) return;
+        note("persona: the Dressing Room is now PlayFab id {}'s", pfid.empty() ? "nobody" : pfid);
+        before         = !gDressingOwner.empty() && accountPfid(gDressingOwner);
+        gDressingOwner = pfid;
+        after          = !pfid.empty() && accountPfid(pfid);
+    }
+    if (before || after) {
+        note("persona: the purchases are read again as {}", after ? "the account's" : "player 1's");
+        refreshInventory();
+    }
 }
 static std::string lentRequest(void* request) {
     std::lock_guard lock(gLendLock);
@@ -1917,6 +1957,24 @@ static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* 
         gLentRequests.erase(request);
     }
     std::wstring method = verb ? verb : L"GET";
+    if (request && host.find(L"entitlements") != std::wstring::npos
+        && (path.find(L"/player/inventory") != std::wstring::npos || path.find(L"/currencies/virtual/balances") != std::wstring::npos)) {
+        std::string owner, token;
+        {
+            std::lock_guard lock(gLendLock);
+            owner = gDressingOwner;
+        }
+        if (!owner.empty()) {
+            std::lock_guard lock(gSlotSubLock);
+            for (auto& [controller, account] : gSlotForController)
+                if (account && account->pfid == owner) token = account->mcToken;
+        }
+        if (!token.empty()) {
+            std::lock_guard lock(gLendLock);
+            gLentRequests[request] = token;
+            note("persona: the purchases request {} goes with the account's sign-in", path.find(L"inventory") != std::wstring::npos ? "inventory" : "Minecoins");
+        }
+    }
     if (request && host.find(L"persona") != std::wstring::npos && path.find(L"/appearance") != std::wstring::npos
         && path.find(L"/appearance/active") == std::wstring::npos) { // the own profiles: read (retrieve) or saved
         std::string owner;
@@ -2264,6 +2322,8 @@ static void install() {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpOpenRequest")), &whOpenDetour, &gWhOpen);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpSendRequest")), &whSendDetour, &gWhSend);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpAddRequestHeaders")), &whHeadersDetour, &gWhHeaders);
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x633F8C0), reinterpret_cast<ll::memory::FuncPtr>(&refreshInventoryDetour),
+                         &gRefreshInventoryOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpWriteData")), &whWriteDetour, &gWhWrite);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpReadData")), &whReadDetour, &gWhRead);
     }
