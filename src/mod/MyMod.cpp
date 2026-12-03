@@ -1894,7 +1894,7 @@ static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* 
         if (auto it = gHosts.find(connection); it != gHosts.end()) host = it->second;
     }
     bool auth = host.find(L"authorization") != std::wstring::npos;
-    if (++seen <= 150 || auth) {
+    if (++seen <= 150 || auth || host.find(L"persona") != std::wstring::npos) {
         if (host.find(L"xboxlive") != std::wstring::npos || host.find(L"playfab") != std::wstring::npos || host.find(L"realms") != std::wstring::npos
             || host.find(L"minecraft") != std::wstring::npos) {
             std::string line;
@@ -1908,13 +1908,16 @@ static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* 
         std::lock_guard lock(gHostLock);
         gAuthRequests.insert(request);
     }
-    if (request && host.find(L"persona") != std::wstring::npos && path.find(L"/appearance/retrieve") != std::wstring::npos) {
+    if (request && host.find(L"persona") != std::wstring::npos && path.find(L"/appearance") != std::wstring::npos
+        && path.find(L"/appearance/active") == std::wstring::npos) { // the own profiles: read (retrieve) or saved
         std::lock_guard lock(gLendLock);
         if (!gLentAuth.empty() && std::chrono::steady_clock::now() < gLentUntil) {
             gLentRequests.insert(request);
             gLentForRequest = gLentAuth;
             gLentAuth.clear(); // one request
-            note("persona: the Dressing Room profiles request goes with the account player's own sign-in");
+            std::string line;
+            for (wchar_t c : std::wstring(verb ? verb : L"GET") + L" " + path.substr(0, 40)) line += c < 128 ? char(c) : '?';
+            note("persona: {} goes with the account player's own sign-in", line);
         }
     }
     return request;
@@ -2971,6 +2974,18 @@ static void* personaInitDetour(void* self, void* a, void* b, void* c) {
     return r;
 }
 
+// PersonaClient::savePersona (1.26.60 rva 25BB3F0, PersonaClient vtable slot 6: this, character handle) saves a
+// Dressing Room change to the persona service as "the signed-in user": an account player's save goes with its sign-in.
+static ll::memory::FuncPtr gSavePersonaOrig = nullptr;
+static void savePersonaDetour(void* self, void* handle) {
+    int controller = *reinterpret_cast<int const*>(reinterpret_cast<uintptr_t>(self) + 0x228);
+    if (auto account = account::own::accountOfController(controller); account && !account->mcToken.empty()) {
+        note("persona: controller {} saves a Dressing Room change of {}", controller, account->gamertag);
+        account::own::lendPersonaAuth(account->mcToken);
+    } else note("persona: controller {} saves a Dressing Room change", controller);
+    reinterpret_cast<void (*)(void*, void*)>(gSavePersonaOrig)(self, handle);
+}
+
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
 // window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
@@ -3863,6 +3878,8 @@ bool MyMod::enable() {
                      &gPlayFabIdOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25AC1C0), reinterpret_cast<ll::memory::FuncPtr>(&personaInitDetour),
                      &gPersonaInitOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25BB3F0), reinterpret_cast<ll::memory::FuncPtr>(&savePersonaDetour),
+                     &gSavePersonaOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
