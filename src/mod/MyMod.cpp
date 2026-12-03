@@ -2968,7 +2968,7 @@ static constexpr char const* kKickButton = "[x]";
 static constexpr char const* kPadButton  = "[p]";
 static constexpr char const* kRoomForSquare = " "; // a leading space: not seen, but the UI can test for it
 // Menu texts come from resource_packs/SplitScreenUI/texts/<language>.lang, in the game's language. Fixed texts are
-// sent as markers the resource pack draws in the player's language: "[d]" Done, "[r:t]"/"[r:s]" the layout choices,
+// sent as markers the resource pack draws in the player's language: "[d]" Done, "[l]" Login with Xbox, "[r:t]"/"[r:s]" the layout choices,
 // "[h:..]" section titles, "[tag:..]" status tags and the titles below.
 static std::string tr(std::string const& key, std::vector<std::string> const& params) {
     auto& i18n = getI18n();
@@ -3394,8 +3394,8 @@ static void offerPicker(SubClientId owner, bool fresh) {
     // "Login with Xbox": first in the list, names this controller's player after a Microsoft account's gamertag.
     toChoice.insert(toChoice.begin(), int(choices.size()));
     choices.push_back({Kind::LoginXbox, 0, owner});
-    buttons.insert(buttons.begin(), tr("splitscreen.loginXbox"));
-    pictures.insert(pictures.begin(), kXbox);
+    buttons.insert(buttons.begin(), "[l]"); // drawn as a green button with the translated text, no picture
+    pictures.insert(pictures.begin(), "");
     int const keep = int(std::find_if(choices.begin(), choices.end(), [](Choice const& c) { return c.kind == Kind::Keep; })
                          - choices.begin());
     if (choices.size() < 2) return;

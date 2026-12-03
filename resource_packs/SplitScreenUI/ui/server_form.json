@@ -219,6 +219,7 @@
       { "full@server_form.splitscreen_row_full": {} },
       { "narrow@server_form.splitscreen_row_narrow": {} },
       { "done@server_form.splitscreen_row_done": {} },
+      { "login@server_form.splitscreen_row_login": {} },
       { "kick@server_form.splitscreen_row_kick": {} },
       { "pad@server_form.splitscreen_row_pad": {} },
       { "radio@server_form.splitscreen_row_radio": {} },
@@ -657,6 +658,16 @@
     ],
     "controls": [ { "button@server_form.splitscreen_button": { "size": [ "100%", 30 ], "anchor_from": "bottom_middle", "anchor_to": "bottom_middle", "$tex": "textures/ui/ore-styled/button/primary/background", "$tex_hover": "textures/ui/ore-styled/button/primary/background_hover", "$tex_pressed": "textures/ui/ore-styled/button/primary/background_pressed", "$text_color": [ 1, 1, 1 ] } } ]
   },
+  "splitscreen_row_login": {
+    "type": "panel",
+    "size": [ "100%", 32 ],
+    "bindings": [
+      { "binding_type": "collection_details", "binding_collection_name": "form_buttons" },
+      { "binding_name": "#form_button_text", "binding_type": "collection", "binding_collection_name": "form_buttons" },
+      { "binding_type": "view", "source_property_name": "(#form_button_text = '[l]')", "target_property_name": "#visible" }
+    ],
+    "controls": [ { "button@server_form.splitscreen_button": { "size": [ "100%", 30 ], "anchor_from": "top_middle", "anchor_to": "top_middle", "$tex": "textures/ui/ore-styled/button/primary/background", "$tex_hover": "textures/ui/ore-styled/button/primary/background_hover", "$tex_pressed": "textures/ui/ore-styled/button/primary/background_pressed", "$text_color": [ 1, 1, 1 ] } } ]
+  },
   "splitscreen_row_kick": {
     "type": "panel",
     "size": [ "100%", 0 ],
@@ -737,7 +748,7 @@
                 "ignored": "$square",
                 "bindings": [
                   { "binding_name": "#form_button_text", "binding_type": "collection", "binding_collection_name": "form_buttons" },
-                  { "binding_type": "view", "source_property_name": "(not (#form_button_text = '[d]'))", "target_property_name": "#visible" }
+                  { "binding_type": "view", "source_property_name": "(not ((#form_button_text = '[d]') or (#form_button_text = '[l]')))", "target_property_name": "#visible" }
                 ]
               }
             },
@@ -752,6 +763,20 @@
                 "bindings": [
                   { "binding_name": "#form_button_text", "binding_type": "collection", "binding_collection_name": "form_buttons" },
                   { "binding_type": "view", "source_property_name": "(#form_button_text = '[d]')", "target_property_name": "#visible" }
+                ]
+              }
+            },
+            {
+              "login_text": {
+                "type": "label",
+                "text": "splitscreen.loginXbox",
+                "color": "$text_color",
+                "size": [ "default", "default" ],
+                "layer": 2,
+                "ignored": "$square",
+                "bindings": [
+                  { "binding_name": "#form_button_text", "binding_type": "collection", "binding_collection_name": "form_buttons" },
+                  { "binding_type": "view", "source_property_name": "(#form_button_text = '[l]')", "target_property_name": "#visible" }
                 ]
               }
             },
