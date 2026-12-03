@@ -2999,6 +2999,13 @@ static void* inventoryStepDetour(void* a, void* b, std::string* text) {
          text ? text->substr(0, 7) : "", callers());
     return reinterpret_cast<void* (*)(void*, void*, std::string*)>(gInventoryStepOrig)(a, b, text);
 }
+// research: EntitlementRefresher::refreshEntitlements (1.26.60 rva 6343880, vtable +0x8): (this, Async* out,
+// shared_ptr<ISessionAuthService const>, SharedAsync<Url>, std::string const&).
+static ll::memory::FuncPtr gRefreshEntOrig = nullptr;
+static void* refreshEntDetour(void* self, void* out, void* auth, void* url, std::string const* text) {
+    note("purchases: refreshEntitlements {} text '{}' from{}", self, text ? *text : "", callers());
+    return reinterpret_cast<void* (*)(void*, void*, void*, void*, std::string const*)>(gRefreshEntOrig)(self, out, auth, url, text);
+}
 static void* balanceStepDetour(void* a, void* b, std::string* text) {
     note("purchases: Minecoins step {} {} text length {} starts '{}' from{}", a, b, text ? text->size() : 0,
          text ? text->substr(0, 7) : "", callers());
@@ -3950,6 +3957,8 @@ bool MyMod::enable() {
                      &gInventoryStepOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6359590), reinterpret_cast<ll::memory::FuncPtr>(&balanceStepDetour),
                      &gBalanceStepOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6343880), reinterpret_cast<ll::memory::FuncPtr>(&refreshEntDetour),
+                     &gRefreshEntOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25ADCB0), reinterpret_cast<ll::memory::FuncPtr>(&playFabIdDetour),
                      &gPlayFabIdOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25AC1C0), reinterpret_cast<ll::memory::FuncPtr>(&personaInitDetour),
