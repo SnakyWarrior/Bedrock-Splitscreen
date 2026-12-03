@@ -74,6 +74,7 @@
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/server/ServerPlayer.h"
 #include "mod/Overlay.h"
+#include "mod/Pads.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/packet/TextPacket.h"
 #include "mc/world/level/GameType.h"
@@ -4083,6 +4084,23 @@ bool MyMod::load() {
 bool MyMod::enable() {
     note("SplitScreenMod enabling");
     overlay::install(); // the game's Direct3D is up by now (at load a device could not be made yet)
+    // research: any controller's Home opens the test menu, up/down move, A picks, B closes
+    pads::start([](pads::Pad const& pad, uint16_t pressed) {
+        note("pads: XInput pad {} ({:04X}:{:04X}) pressed {:04X}", pad.index, pad.vid, pad.pid, pressed);
+        static std::vector<std::string> const items{"SnakyWarrior", "PazThuFUP", "Player 3", "New player"};
+        static int                            selected = 0;
+        if (pressed & pads::kHome) {
+            if (overlay::visible()) overlay::hide();
+            else overlay::show(fmt::format("Who is playing? (controller {:04X}:{:04X})", pad.vid, pad.pid), items, selected = 0);
+            return;
+        }
+        if (!overlay::visible()) return;
+        if (pressed & pads::kUp) selected = (selected + int(items.size()) - 1) % int(items.size());
+        if (pressed & pads::kDown) selected = (selected + 1) % int(items.size());
+        if (pressed & pads::kA) note("pads: picked {}", items[selected]);
+        if (pressed & (pads::kA | pads::kB)) return overlay::hide();
+        overlay::show(fmt::format("Who is playing? (controller {:04X}:{:04X})", pad.vid, pad.pid), items, selected);
+    });
     if (!gLlClient || !ll::service::getClientInstance() || gLlClient->load() != ll::service::getClientInstance().as_ptr()) {
         note("LeviLamina client pointer not found: leaving a world with several players may crash");
         gLlClient = nullptr;
