@@ -3425,11 +3425,9 @@ static void openSettings(int who) {
         auto status     = sub == 0 ? "Player 1" : withPad.contains(controller) ? "Playing" : "No controller";
         // a square button at the end of the row: remove players 2-4, or take player 1's controller if they have one
         bool square = sub != 0 || firstPad;
-        // an account is its own person: nobody takes its place and it takes nobody's (its sign-in stays with its
-        // controller, so swapping controllers would hand the account to someone else). An account may still take a
-        // player left without a controller: its controller goes there and the account leaves.
-        bool apart = sub != who && (accountOf(sub) || (accountOf(who) && withPad.contains(controller)));
-        items.push_back({apart ? Act::Nothing : Act::Swap, sub});
+        // picking any other player swaps controllers (an account's sign-in stays with its player, only the controller
+        // moves); a player whose controller went to someone without one leaves
+        items.push_back({Act::Swap, sub});
         buttons.push_back(fmt::format("{}{}", square ? kRoomForSquare : "", name));
         pictures.push_back(withPad.contains(controller) ? badge(sub) : accountOf(sub) ? kXbox : kNameTag);
         if (sub == who) { // "You", drawn on the row above
