@@ -1861,11 +1861,16 @@ void lendPersonaAuth(std::string const& header) {
 // The purchases (skins, Character Creator items, emotes, capes) the game unlocks come from one inventory, player 1's,
 // read again by EntitlementManager::_refreshInventory (1.26.60 rva 633F8C0: this, Bedrock::Threading::Async<void>* out).
 // The inventory itself is fetched once and kept: the entitlement service (1.26.60 rva 632EB20, its vtable +0xB8,
-// which runs EntitlementRefresher::refreshEntitlements) answers again with the kept result while its shared async at
-// +0x238/+0x240 is set. While an account player's Dressing Room is open the inventory is read again with that
+// which runs EntitlementRefresher::refreshEntitlements) fetches again only when its session check (the object at
+// +0x230, vtable +0x38, rva 63436E0: bool(this), "the signed-in user changed") says so. While an account player's Dressing Room is open the inventory is read again with that
 // account's sign-in (see whOpenDetour), and again as player 1's when it closes.
-static ll::memory::FuncPtr gRefreshInventoryOrig = nullptr, gEntRefreshOrig = nullptr;
+static ll::memory::FuncPtr gRefreshInventoryOrig = nullptr, gEntRefreshOrig = nullptr, gSessionChangedOrig = nullptr;
 static std::atomic<void*>  gEntitlements{nullptr}, gEntService{nullptr};
+static std::atomic<bool>   gForceRefetch{false};
+static bool sessionChangedDetour(void* self) {
+    if (gForceRefetch.exchange(false)) return true;
+    return reinterpret_cast<bool (*)(void*)>(gSessionChangedOrig)(self);
+}
 static void* refreshInventoryDetour(void* self, void* out) {
     gEntitlements = self;
     return reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out);
@@ -1888,11 +1893,7 @@ static void refreshInventory() {
     ll::thread::ClientThreadExecutor::getDefault().execute([] {
         auto self = gEntitlements.load();
         if (!self || !gRefreshInventoryOrig) return note("purchases: can't be read again yet");
-        if (auto service = gEntService.load()) {
-            // shortcut: the kept result's reference is left alive (a few bytes per Dressing Room visit)
-            auto kept = reinterpret_cast<void**>(uintptr_t(service) + 0x238);
-            kept[0] = kept[1] = nullptr;
-        }
+        gForceRefetch = true;
         // shortcut: the returned Async<void> (a shared state) is left alive too
         auto out = new std::array<uint64_t, 4>{};
         reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out->data());
@@ -2344,6 +2345,8 @@ static void install() {
                          &gRefreshInventoryOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
         ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x632EB20), reinterpret_cast<ll::memory::FuncPtr>(&entRefreshDetour),
                          &gEntRefreshOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x63436E0), reinterpret_cast<ll::memory::FuncPtr>(&sessionChangedDetour),
+                         &gSessionChangedOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpWriteData")), &whWriteDetour, &gWhWrite);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpReadData")), &whReadDetour, &gWhRead);
     }
