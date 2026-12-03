@@ -24,6 +24,8 @@
 #include <vector>
 
 #include <Windows.h>
+#include <wincrypt.h>
+#pragma comment(lib, "advapi32.lib")
 #include <shellapi.h>
 #include <winhttp.h>
 
@@ -44,6 +46,8 @@
 #include "ll/api/mod/RegisterHelper.h"
 #include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/utils/StacktraceUtils.h"
+#include "mc/world/level/storage/db_helpers/Category.h"
+#include "mc/world/level/storage/LevelStorage.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/certificates/identity/PlayerAuthenticationType.h"
 #include "mc/certificates/identity/RawGameServerToken.h"
@@ -349,9 +353,33 @@ static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries =
 static void signInController(SubClientId owner, int controller, int saved);
 static void* firstPlayerPad();
 static void  nameLocalPlayer(int controller, std::string gamertag, int tries);
-namespace account::own { int slotsPlaying(); bool controllerSignedIn(int controller); }
+namespace account::own {
+int                                 slotsPlaying();
+bool                                controllerSignedIn(int controller);
+std::pair<uint64_t, std::string>    savedAccount(int index); // xuid 0 when there is none
+} // namespace account::own
 static void  freeFirstPad(IMinecraftGame& game, void* pad);
 static std::atomic_bool gViewportFromTop = true;
+
+// The world's account id of an Xbox account: a name-based (MD5) UUID of "pocket-auth-1-xuid:<xuid>".
+static std::string accountMsaId(uint64_t xuid) {
+    auto       text = fmt::format("pocket-auth-1-xuid:{}", xuid);
+    uint8_t    h[16]{};
+    HCRYPTPROV prov = 0;
+    HCRYPTHASH hash = 0;
+    DWORD      size = sizeof(h);
+    if (CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+        if (CryptCreateHash(prov, CALG_MD5, 0, 0, &hash)) {
+            CryptHashData(hash, reinterpret_cast<BYTE const*>(text.data()), DWORD(text.size()), 0);
+            CryptGetHashParam(hash, HP_HASHVAL, h, &size, 0);
+            CryptDestroyHash(hash);
+        }
+        CryptReleaseContext(prov, 0);
+    }
+    h[6] = (h[6] & 0x0F) | 0x30, h[8] = (h[8] & 0x3F) | 0x80;
+    return fmt::format("{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}", h[0], h[1], h[2],
+                       h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
+}
 
 static void runTrigger(std::string const& cmd, int arg) {
     auto client = ll::service::getClientInstance();
@@ -364,6 +392,15 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "free") { // test: player 1's controller gets a slot of its own (the pause menu's red button)
         if (auto pad = firstPlayerPad()) return freeFirstPad(game, pad);
         return note("trigger free: player 1 has no controller");
+    }
+    if (cmd == "forget") { // repair: the open world forgets saved account `arg`'s link to a character (it starts anew)
+        auto [xuid, gamertag] = account::own::savedAccount(arg);
+        if (!xuid) return note("trigger forget: no saved account {}", arg);
+        auto level = ll::service::getLevel();
+        if (!level) return note("trigger forget: no world is open");
+        auto key = "player_" + accountMsaId(xuid);
+        (void)level->getLevelStorage().deleteData(key, DBHelpers::Category::Player);
+        return note("trigger forget: {} ({}) is no longer linked to a character in this world", gamertag, key);
     }
     if (cmd == "login") { // test: the player on controller `arg` signs in with the window, as "Login with Xbox"
         for (auto& [sub, other] : game.getClientInstanceMap())
@@ -1481,6 +1518,11 @@ static std::vector<SavedSlot> savedSlots() {
         out.push_back({std::strtoull(line.substr(0, a).c_str(), nullptr, 10), line.substr(a + 1, b - a - 1), line.substr(b + 1)});
     }
     return out;
+}
+std::pair<uint64_t, std::string> savedAccount(int index) {
+    auto all = savedSlots();
+    if (index < 0 || index >= int(all.size())) return {0, {}};
+    return {all[index].xuid, all[index].gamertag};
 }
 static void saveSlot(SavedSlot const& slot) {
     auto all = savedSlots();
