@@ -46,6 +46,8 @@
 #include "ll/api/mod/RegisterHelper.h"
 #include "ll/api/service/TargetedBedrock.h"
 #include "ll/api/utils/StacktraceUtils.h"
+#include "mc/deps/json/Reader.h"
+#include "mc/deps/json/Value.h"
 #include "mc/world/level/storage/db_helpers/Category.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include "mc/client/game/ClientInstance.h"
@@ -1592,6 +1594,7 @@ struct SlotAccount {
     std::mutex                                                  xstsLock;
     std::map<std::string, std::pair<std::string, int64_t>>      xsts; // relyingParty -> {"XBL3.0 x=..." header, fetched at}
     std::string                                                 mcToken; // Minecraft services "MCToken ..." from session/start
+    std::string appearance; // its Dressing Room look: the JSON array the persona service calls "universalApp"
 };
 static std::mutex  gSessionBodyLock;
 static std::string gSessionBody; // the game's own session/start request (its device block and PlayFab ticket)
@@ -1677,11 +1680,23 @@ static std::string slotMinecraftSession(std::shared_ptr<SlotAccount> const& slot
     note("account: Minecraft services session of {}: HTTP {}{}", slot->gamertag, status, header.empty() ? fmt::format(", answer {}", body.substr(0, 300)) : "");
     if (status != 200 || header.empty()) return {};
     slot->mcToken = header;
-    { // research: the account's Dressing Room appearance, to give its player its own skin
+    { // the account's Dressing Room appearance, so its player wears its own skin
         std::wstring auth = L"Authorization: ";
         for (char ch : header) auth += wchar_t(static_cast<unsigned char>(ch));
         auto [st, look] = post(L"persona-secondary.franchise.minecraft-services.net", std::wstring(L"/api/v1.0/appearance/active?ids=") + std::wstring(pfid.begin(), pfid.end()), "", true, auth, L"GET");
-        note("account: appearance of {}: HTTP {}, {} bytes: {}", slot->gamertag, st, look.size(), look.substr(0, 3000));
+        // the "universalApp" array, cut out by bracket depth (no strings inside contain brackets)
+        if (auto at = look.find("\"universalApp\":"); st == 200 && at != std::string::npos) {
+            auto from = look.find('[', at);
+            int  depth = 0;
+            for (auto i = from; from != std::string::npos && i < look.size(); ++i) {
+                depth += look[i] == '[' ? 1 : look[i] == ']' ? -1 : 0;
+                if (depth == 0) {
+                    slot->appearance = look.substr(from, i - from + 1);
+                    break;
+                }
+            }
+        }
+        note("account: appearance of {}: HTTP {}, {} bytes kept", slot->gamertag, st, slot->appearance.size());
     }
     return header;
 }
@@ -2811,6 +2826,18 @@ static void splitUserDetour(void* self, std::string* xuid, int id, void* json) {
     reinterpret_cast<void (*)(void*, std::string*, int, void*)>(gSplitUserOrig)(self, xuid, id, json);
 }
 static void* splitLookDetour(void* self, void* out, std::string const* xuid, int id) {
+    // A controller signed in with its own account wears that account's Dressing Room look (the game asks by
+    // controller, xuid empty, and would give the local split-screen player's look). 25C5DB0 is
+    // PersonaRepository::_createAppearanceFromJson (this, out, appearance array).
+    if (auto account = account::own::accountOfController(id); account && !account->appearance.empty()) {
+        Json::Value  look;
+        Json::Reader reader;
+        if (reader.parse(account->appearance, look, false)) {
+            note("persona: controller {} wears the look of {}", id, account->gamertag);
+            return reinterpret_cast<void* (*)(void*, void*, Json::Value const*)>(gameBase() + 0x25C5DB0)(self, out, &look);
+        }
+        note("persona: the look of {} could not be read", account->gamertag);
+    }
     note("persona: getSplitscreenAppearance xuid '{}' controller {} (from rva {:X})", xuid ? *xuid : "", id,
          uintptr_t(_ReturnAddress()) - gameBase());
     return reinterpret_cast<void* (*)(void*, void*, std::string const*, int)>(gSplitLookOrig)(self, out, xuid, id);
@@ -2835,7 +2862,13 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
         else account::own::signInForSlot(std::move(done));
     };
     signIn([owner, controller, rejoin](uint64_t xuid, std::string gamertag, std::string userToken) {
-        ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, xuid, gamertag, userToken, rejoin] {
+        // Its Minecraft services session (and Dressing Room look) before the player rejoins, which builds its skin.
+        auto early = std::make_shared<account::own::SlotAccount>();
+        early->xuid      = xuid;
+        early->gamertag  = gamertag;
+        early->userToken = userToken;
+        if (!gamertag.empty()) account::own::slotMinecraftSession(early);
+        ll::thread::ClientThreadExecutor::getDefault().execute([owner, controller, gamertag, rejoin, early] {
             if (gamertag.empty()) {
                 note("account: no account was signed in for this player");
                 return rejoin();
@@ -2855,10 +2888,7 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
                 note("account: controller {} is not connected any more: the sign-in is dropped", controller);
                 return rejoin();
             }
-            auto slot          = std::make_shared<account::own::SlotAccount>();
-            slot->xuid         = xuid;
-            slot->gamertag     = gamertag;
-            slot->userToken    = userToken;
+            auto slot = early;
             // A real duplicate of the game's own user handle: a genuine handle the Game Runtime and the Xbox services
             // accept (an invented one made the game drop the new player), with a pointer value of its own that the hooks
             // map to this account.
@@ -2871,7 +2901,7 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
                 std::lock_guard lock(account::own::gSlotLock);
                 account::own::gSlots[handle] = slot;
             }
-            note("account: controller {} reconnects as {} ({})", controller, gamertag, xuid);
+            note("account: controller {} reconnects as {} ({})", controller, gamertag, slot->xuid);
             // The game hands a connecting controller to the first slot with a user and no controller (player 1's when
             // it plays on keyboard): hide the other slots' users during the reconnect, as newPlayerFor does.
             std::vector<std::pair<void**, void*>> hidden;
