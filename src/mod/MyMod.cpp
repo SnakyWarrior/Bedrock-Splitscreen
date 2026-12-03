@@ -347,6 +347,7 @@ static void spanMonitors(bool on);
 static void accountTest();
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
 static void signInController(SubClientId owner, int controller, int saved);
+static void* firstPlayerPad();
 static std::atomic_bool gViewportFromTop = true;
 
 static void runTrigger(std::string const& cmd, int arg) {
@@ -357,6 +358,10 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "account2") accountTest(); // test: a second Xbox account for the free controller
     if (cmd == "span") spanMonitors(arg != 0);      // test: the game window over two screens
     if (cmd == "spany") gViewportFromTop = arg != 0; // test: which corner the viewports count from
+    if (cmd == "free") { // test: player 1's controller gets a slot of its own (the pause menu's red button)
+        if (auto pad = firstPlayerPad()) return freeFirstPad(game, pad);
+        return note("trigger free: player 1 has no controller");
+    }
     if (cmd == "login") { // test: the player on controller `arg` signs in with the window, as "Login with Xbox"
         for (auto& [sub, other] : game.getClientInstanceMap())
             if (other && other->getControllerId() == arg && sub != SubClientId::PrimaryClient) return signInController(sub, arg, -1);
