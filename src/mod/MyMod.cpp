@@ -36,6 +36,7 @@
 #endif
 #include "third_party/WebView2.h"
 #include <intrin.h>
+#include <cwctype>
 
 #include <fmt/format.h>
 #include <fmt/ranges.h>
@@ -1859,7 +1860,9 @@ static std::wstring withLentAuth(std::wstring headers) {
         std::lock_guard lock(gLendLock);
         auth = gLentForRequest;
     }
-    auto at = headers.find(L"Authorization:");
+    std::wstring lower = headers;
+    for (auto& ch : lower) ch = wchar_t(std::towlower(ch));
+    auto at = lower.find(L"authorization:"); // the game writes it in lower case
     if (at == std::wstring::npos || auth.empty()) return headers;
     auto end = headers.find(L"\r\n", at);
     headers.replace(at, (end == std::wstring::npos ? headers.size() : end) - at, L"Authorization: " + std::wstring(auth.begin(), auth.end()));
@@ -1955,7 +1958,7 @@ static int whHeadersDetour(void* request, wchar_t const* headers, uint32_t lengt
     using Fn = int (*)(void*, wchar_t const*, uint32_t, uint32_t);
     if (headers && lentRequest(request)) {
         auto own = withLentAuth(length == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, length));
-        note("persona: lent sign-in put into the added headers ({})", own.find(L"Authorization:") != std::wstring::npos ? "has Authorization" : "no Authorization");
+        note("persona: lent sign-in put into the added headers ({})", own.find(L"Authorization: MCToken") != std::wstring::npos ? "replaced" : "no authorization here");
         return reinterpret_cast<Fn>(gWhHeaders)(request, own.c_str(), uint32_t(-1), modifiers);
     }
     return reinterpret_cast<Fn>(gWhHeaders)(request, headers, length, modifiers);
@@ -1964,7 +1967,7 @@ static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersL
     rewriteBody(optional, optionalLength);
     if (headers && headersLength && lentRequest(request)) {
         auto own = withLentAuth(headersLength == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, headersLength));
-        note("persona: lent sign-in in the sent headers ({})", own.find(L"Authorization:") != std::wstring::npos ? "has Authorization" : "no Authorization");
+        note("persona: lent sign-in in the sent headers ({})", own.find(L"Authorization: MCToken") != std::wstring::npos ? "replaced" : "no authorization here");
         return reinterpret_cast<int (*)(void*, wchar_t const*, uint32_t, void*, uint32_t, uint32_t, uintptr_t)>(gWhSend)(
             request, own.c_str(), uint32_t(-1), optional, optionalLength, total, context);
     }
