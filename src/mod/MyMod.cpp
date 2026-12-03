@@ -2843,6 +2843,14 @@ static void* splitLookDetour(void* self, void* out, std::string const* xuid, int
     return reinterpret_cast<void* (*)(void*, void*, std::string const*, int)>(gSplitLookOrig)(self, out, xuid, id);
 }
 
+// research: the persona character collection makes a character per (profile type, PlayFab id) (1.26.60 rva 69F3090:
+// this, type, std::string const& playFabId -> PersonaCharacter&): whose characters the Dressing Room of player 2 uses.
+static ll::memory::FuncPtr gAddCharacterOrig = nullptr;
+static void* addCharacterDetour(void* self, int type, std::string const* pfid) {
+    note("persona: character of type {} for PlayFab id '{}' (from rva {:X})", type, pfid ? *pfid : "", uintptr_t(_ReturnAddress()) - gameBase());
+    return reinterpret_cast<void* (*)(void*, int, std::string const*)>(gAddCharacterOrig)(self, type, pfid);
+}
+
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
 // window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
@@ -3724,6 +3732,8 @@ bool MyMod::enable() {
                      &gSplitUserOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C5CC0), reinterpret_cast<ll::memory::FuncPtr>(&splitLookDetour),
                      &gSplitLookOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x69F3090), reinterpret_cast<ll::memory::FuncPtr>(&addCharacterDetour),
+                     &gAddCharacterOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
