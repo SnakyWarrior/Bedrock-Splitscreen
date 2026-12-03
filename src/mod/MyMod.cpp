@@ -1858,11 +1858,60 @@ void lendPersonaAuth(std::string const& header) {
 }
 // The Dressing Room opened last: the game makes its editing copies (profile type 10) for that player's PlayFab id.
 // Its saves (PUT /appearance) go with that player's sign-in. shortcut: one Dressing Room at a time.
+// The purchases (skins, Character Creator items, emotes, capes) the game unlocks come from one inventory, player 1's,
+// read again by EntitlementManager::_refreshInventory (1.26.60 rva 633F8C0: this, Bedrock::Threading::Async<void>* out).
+// The inventory itself is fetched once and kept: the entitlement service (1.26.60 rva 632EB20, its vtable +0xB8,
+// which runs EntitlementRefresher::refreshEntitlements) answers again with the kept result while its shared async at
+// +0x238/+0x240 is set. While an account player's Dressing Room is open the inventory is read again with that
+// account's sign-in (see whOpenDetour), and again as player 1's when it closes.
+static ll::memory::FuncPtr gRefreshInventoryOrig = nullptr, gEntRefreshOrig = nullptr;
+static std::atomic<void*>  gEntitlements{nullptr}, gEntService{nullptr};
+static void* refreshInventoryDetour(void* self, void* out) {
+    gEntitlements = self;
+    return reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out);
+}
+static void* entRefreshDetour(void* self, void* out, void* c, void* d, void* e, void* f) {
+    static std::atomic<int> seen{0};
+    if (++seen <= 5)
+        note("purchases: inventory service {} asked (kept result {}) from{}", self, *reinterpret_cast<void**>(uintptr_t(self) + 0x238) != nullptr,
+             callers()); // research
+    gEntService = self;
+    return reinterpret_cast<void* (*)(void*, void*, void*, void*, void*, void*)>(gEntRefreshOrig)(self, out, c, d, e, f);
+}
+static bool accountPfid(std::string const& pfid) {
+    std::lock_guard lock(gSlotSubLock);
+    for (auto& [controller, account] : gSlotForController)
+        if (account && account->pfid == pfid) return true;
+    return false;
+}
+static void refreshInventory() {
+    ll::thread::ClientThreadExecutor::getDefault().execute([] {
+        auto self = gEntitlements.load();
+        if (!self || !gRefreshInventoryOrig) return note("purchases: can't be read again yet");
+        if (auto service = gEntService.load()) {
+            // shortcut: the kept result's reference is left alive (a few bytes per Dressing Room visit)
+            auto kept = reinterpret_cast<void**>(uintptr_t(service) + 0x238);
+            kept[0] = kept[1] = nullptr;
+        }
+        // shortcut: the returned Async<void> (a shared state) is left alive too
+        auto out = new std::array<uint64_t, 4>{};
+        reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out->data());
+    });
+}
 void setDressingOwner(std::string const& pfid) {
-    std::lock_guard lock(gLendLock);
-    if (gDressingOwner == pfid) return;
-    note("persona: the Dressing Room is now PlayFab id {}'s", pfid.empty() ? "nobody" : pfid);
-    gDressingOwner = pfid;
+    bool before, after;
+    {
+        std::lock_guard lock(gLendLock);
+        if (gDressingOwner == pfid) return;
+        note("persona: the Dressing Room is now PlayFab id {}'s", pfid.empty() ? "nobody" : pfid);
+        before         = !gDressingOwner.empty() && accountPfid(gDressingOwner);
+        gDressingOwner = pfid;
+        after          = !pfid.empty() && accountPfid(pfid);
+    }
+    if (before || after) {
+        note("purchases: read again as {}", after ? "the account's" : "player 1's");
+        refreshInventory();
+    }
 }
 static std::string lentRequest(void* request) {
     std::lock_guard lock(gLendLock);
@@ -2291,6 +2340,10 @@ static void install() {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpOpenRequest")), &whOpenDetour, &gWhOpen);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpSendRequest")), &whSendDetour, &gWhSend);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpAddRequestHeaders")), &whHeadersDetour, &gWhHeaders);
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x633F8C0), reinterpret_cast<ll::memory::FuncPtr>(&refreshInventoryDetour),
+                         &gRefreshInventoryOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x632EB20), reinterpret_cast<ll::memory::FuncPtr>(&entRefreshDetour),
+                         &gEntRefreshOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpWriteData")), &whWriteDetour, &gWhWrite);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpReadData")), &whReadDetour, &gWhRead);
     }
