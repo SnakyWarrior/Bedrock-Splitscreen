@@ -348,7 +348,7 @@ static void accountTest();
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
 static void signInController(SubClientId owner, int controller, int saved);
 static void* firstPlayerPad();
-namespace account::own { int slotsPlaying(); }
+namespace account::own { int slotsPlaying(); bool controllerSignedIn(int controller); }
 static void  freeFirstPad(IMinecraftGame& game, void* pad);
 static std::atomic_bool gViewportFromTop = true;
 
@@ -1549,14 +1549,19 @@ struct SlotAccount {
     std::map<std::string, std::pair<std::string, int64_t>>      xsts; // relyingParty -> {"XBL3.0 x=..." header, fetched at}
     std::string                                                 mcToken; // Minecraft services "MCToken ..." from session/start
 };
-// Which split-screen player (sub id) a slot account plays as, so its world-entry token can be its own.
 static std::mutex  gSessionBodyLock;
 static std::string gSessionBody; // the game's own session/start request (its device block and PlayFab ticket)
+// Which controller slot a slot account is signed in on: its player enters with the account's own token, also after
+// leaving and joining again (as a console keeps a controller's sign-in).
 static std::mutex                                     gSlotSubLock;
-static std::map<int, std::shared_ptr<SlotAccount>>    gSlotForSub;
+static std::map<int, std::shared_ptr<SlotAccount>>    gSlotForController;
 int slotsPlaying() {
     std::lock_guard lock(gSlotSubLock);
-    return int(gSlotForSub.size());
+    return int(gSlotForController.size());
+}
+bool controllerSignedIn(int controller) {
+    std::lock_guard lock(gSlotSubLock);
+    return gSlotForController.contains(controller);
 }
 static std::mutex                            gSlotLock;
 static std::map<void*, std::shared_ptr<SlotAccount>> gSlots;
@@ -2551,12 +2556,13 @@ static ll::memory::FuncPtr gUmNeedsOrig = nullptr, gUmSignInOrig = nullptr, gUm2
 // tryGetIdForNewSubClient (rva 876D80) needs +0x28(controller) true and +0x130(controller) false
 static uint64_t um28Detour(void* self, uint64_t controller, uint64_t c, uint64_t d) {
     auto r = reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUm28Orig)(self, controller, c, d);
-    note("users: +0x28(controller {}) -> {} (must be 1)", int(controller), r & 0xFF);
+    // A controller signed in with its own account may always join again (after Save & Exit its player had left, and
+    // the game only lets the one controller it last allowed join).
+    if (!(r & 0xFF) && account::own::controllerSignedIn(int(controller))) return 1;
     return r;
 }
 static uint64_t um130Detour(void* self, uint64_t controller, uint64_t c, uint64_t d) {
     auto r = reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUm130Orig)(self, controller, c, d);
-    note("users: +0x130(controller {}) -> {} (must be 0)", int(controller), r & 0xFF);
     return r;
 }
 static uint64_t umNeedsDetour(void* self, uint64_t controller, uint64_t flag, uint64_t d) {
@@ -2636,7 +2642,8 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
             std::shared_ptr<account::own::SlotAccount> slot;
             if (self) {
                 std::lock_guard lock(account::own::gSlotSubLock);
-                if (auto it = account::own::gSlotForSub.find(int(self->getClientSubId())); it != account::own::gSlotForSub.end()) slot = it->second;
+                if (auto it = account::own::gSlotForController.find(self->getControllerId()); it != account::own::gSlotForController.end())
+                    slot = it->second;
             }
             if (slot) {
                 auto key = account::own::jstr(json, "cpk");
@@ -2706,10 +2713,6 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
                 std::lock_guard lock(account::own::gSlotLock);
                 account::own::gSlots[handle] = slot;
             }
-            {
-                std::lock_guard lock(account::own::gSlotSubLock);
-                account::own::gSlotForSub[int(owner)] = slot;
-            }
             note("account: controller {} reconnects as {} ({})", controller, gamertag, xuid);
             // The game hands a connecting controller to the first slot with a user and no controller (player 1's when
             // it plays on keyboard): hide the other slots' users during the reconnect, as newPlayerFor does.
@@ -2740,10 +2743,14 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
             // identity baked in, so it leaves and rejoins (as on a real Xbox, signing in happens before the player
             // appears), now picking up the just-connected account.
             ll::thread::ClientThreadExecutor::getDefault().executeAfter(
-                [owner, controller, device] {
+                [owner, controller, device, account = slot] {
                     int slot = slotOfDevice(device); // where the game put the controller now
                     note("account: the signed-in controller is in slot {} (was {})", slot, controller);
                     if (slot < 0) slot = controller;
+                    {
+                        std::lock_guard lock(account::own::gSlotSubLock);
+                        account::own::gSlotForController[slot] = account;
+                    }
                     if (auto c = ll::service::getClientInstance()) allowJoinFor(c->getMinecraftGame(), slot);
                     rejoinAs(owner, slot, int(owner));
                 },
@@ -3077,6 +3084,11 @@ static void offerPicker(SubClientId owner, bool fresh) {
     auto  clients = game.getClientInstanceMap();
     if (!clients.contains(owner) || !clients.at(owner)) return;
     int controller = clients.at(owner)->getControllerId();
+    if (fresh && account::own::controllerSignedIn(controller)) { // it came back as its own account: nothing to choose
+        note("picker: controller {} is signed in: player {} plays as its account", controller, int(owner) + 1);
+        if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
+        return;
+    }
 
     std::set<int> withPad;
     if (auto handler = controllerHandler()) {
