@@ -1857,45 +1857,11 @@ void lendPersonaAuth(std::string const& header) {
 }
 // The Dressing Room opened last: the game makes its editing copies (profile type 10) for that player's PlayFab id.
 // Its saves (PUT /appearance) go with that player's sign-in. shortcut: one Dressing Room at a time.
-// The purchases (skins, Character Creator items, emotes, capes) the game unlocks come from one inventory, player 1's,
-// read by EntitlementManager::_refreshInventory (1.26.60 rva 633F8C0: this, Bedrock::Threading::Async<void>* out).
-// While an account player's Dressing Room is open the inventory is read with that account's sign-in, and read again
-// as player 1's when it closes.
-static ll::memory::FuncPtr gRefreshInventoryOrig = nullptr;
-static std::atomic<void*>  gEntitlements{nullptr};
-static void* refreshInventoryDetour(void* self, void* out) {
-    gEntitlements = self;
-    return reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out);
-}
-static bool accountPfid(std::string const& pfid) {
-    std::lock_guard lock(gSlotSubLock);
-    for (auto& [controller, account] : gSlotForController)
-        if (account && account->pfid == pfid) return true;
-    return false;
-}
-static void refreshInventory() {
-    ll::thread::ClientThreadExecutor::getDefault().execute([] {
-        auto self = gEntitlements.load();
-        if (!self || !gRefreshInventoryOrig) return note("persona: the purchases can't be read again yet");
-        // shortcut: the returned Async<void> (a shared state) is left alive, a few bytes per Dressing Room visit
-        auto out = new std::array<uint64_t, 4>{};
-        reinterpret_cast<void* (*)(void*, void*)>(gRefreshInventoryOrig)(self, out->data());
-    });
-}
 void setDressingOwner(std::string const& pfid) {
-    bool before, after;
-    {
-        std::lock_guard lock(gLendLock);
-        if (gDressingOwner == pfid) return;
-        note("persona: the Dressing Room is now PlayFab id {}'s", pfid.empty() ? "nobody" : pfid);
-        before         = !gDressingOwner.empty() && accountPfid(gDressingOwner);
-        gDressingOwner = pfid;
-        after          = !pfid.empty() && accountPfid(pfid);
-    }
-    if (before || after) {
-        note("persona: the purchases are read again as {}", after ? "the account's" : "player 1's");
-        refreshInventory();
-    }
+    std::lock_guard lock(gLendLock);
+    if (gDressingOwner == pfid) return;
+    note("persona: the Dressing Room is now PlayFab id {}'s", pfid.empty() ? "nobody" : pfid);
+    gDressingOwner = pfid;
 }
 static std::string lentRequest(void* request) {
     std::lock_guard lock(gLendLock);
@@ -2322,8 +2288,6 @@ static void install() {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpOpenRequest")), &whOpenDetour, &gWhOpen);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpSendRequest")), &whSendDetour, &gWhSend);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpAddRequestHeaders")), &whHeadersDetour, &gWhHeaders);
-        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x633F8C0), reinterpret_cast<ll::memory::FuncPtr>(&refreshInventoryDetour),
-                         &gRefreshInventoryOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpWriteData")), &whWriteDetour, &gWhWrite);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpReadData")), &whReadDetour, &gWhRead);
     }
@@ -3016,6 +2980,13 @@ static void* personaOnUserDetour(void* self, void* out, int type, void* look, st
     if ((type & 0xFF) == 10 && pfid && !pfid->empty()) account::own::setDressingOwner(*pfid); // the Dressing Room's editing copies
     note("persona: createPersonaOnUser type {} PlayFab id '{}' from{}", type & 0xFF, pfid ? *pfid : "", callers());
     return reinterpret_cast<void* (*)(void*, void*, int, void*, std::string const*, void*)>(gPersonaOnUserOrig)(self, out, type, look, pfid, callback);
+}
+// research: who reads the purchases (inventory). 1.26.60 rva 153BD40 (vtable slot 10: this, std::string* out) makes
+// the address of GET /api/v1.0/player/inventory.
+static ll::memory::FuncPtr gInventoryUrlOrig = nullptr;
+static std::string* inventoryUrlDetour(void* self, std::string* out) {
+    note("purchases: inventory address asked by {} from{}", self, callers());
+    return reinterpret_cast<std::string* (*)(void*, std::string*)>(gInventoryUrlOrig)(self, out);
 }
 static void* createPersonaDetour(void* self, void* out, int type, void* look, std::string const* pfid, void* callback) {
     if (!pfid || !pfid->empty()) note("persona: createPersona type {} PlayFab id '{}' from{}", type & 0xFF, pfid ? *pfid : "", callers());
@@ -3957,6 +3928,8 @@ bool MyMod::enable() {
                      &gCreatePersonaOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C3400), reinterpret_cast<ll::memory::FuncPtr>(&personaOnUserDetour),
                      &gPersonaOnUserOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x153BD40), reinterpret_cast<ll::memory::FuncPtr>(&inventoryUrlDetour),
+                     &gInventoryUrlOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25ADCB0), reinterpret_cast<ll::memory::FuncPtr>(&playFabIdDetour),
                      &gPlayFabIdOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25AC1C0), reinterpret_cast<ll::memory::FuncPtr>(&personaInitDetour),
