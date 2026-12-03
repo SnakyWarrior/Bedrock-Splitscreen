@@ -2851,6 +2851,14 @@ static void* addCharacterDetour(void* self, int type, std::string const* pfid) {
     return reinterpret_cast<void* (*)(void*, int, std::string const*)>(gAddCharacterOrig)(self, type, pfid);
 }
 
+// research: who makes a persona for an empty PlayFab id (PersonaRepository vtable +0x100, 1.26.60 rva 25C4670:
+// this, out, profile type, appearance, std::string const& playFabId, callback).
+static ll::memory::FuncPtr gCreatePersonaOrig = nullptr;
+static void* createPersonaDetour(void* self, void* out, int type, void* look, std::string const* pfid, void* callback) {
+    note("persona: createPersona type {} PlayFab id '{}' (from rva {:X})", type & 0xFF, pfid ? *pfid : "", uintptr_t(_ReturnAddress()) - gameBase());
+    return reinterpret_cast<void* (*)(void*, void*, int, void*, std::string const*, void*)>(gCreatePersonaOrig)(self, out, type, look, pfid, callback);
+}
+
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
 // window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
@@ -3735,6 +3743,8 @@ bool MyMod::enable() {
                      &gSplitLookOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x69F3090), reinterpret_cast<ll::memory::FuncPtr>(&addCharacterDetour),
                      &gAddCharacterOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C4670), reinterpret_cast<ll::memory::FuncPtr>(&createPersonaDetour),
+                     &gCreatePersonaOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
