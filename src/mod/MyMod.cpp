@@ -2996,58 +2996,61 @@ static void openSettings(int who) {
     items.push_back({Act::Nothing, -1});
     buttons.push_back("[h:Players]");
     pictures.emplace_back();
-    for (int sub = 0; sub <= 3; ++sub) {
-        auto it   = clients.find(SubClientId(sub));
-        auto name = localName(clients, sub);
-        if (it != clients.end() && it->second) { // playing: pick to play as them, square to remove / free controller
-            int  controller = it->second->getControllerId();
-            auto status     = sub == 0 ? "Player 1" : withPad.contains(controller) ? "Playing" : "No controller";
-            // a square button at the end of the row: remove players 2-4, or take player 1's controller if they have one
-            bool square = sub != 0 || firstPad;
-            items.push_back({Act::Swap, sub});
-            buttons.push_back(fmt::format("{}{}", square ? kRoomForSquare : "", name));
-            pictures.push_back(withPad.contains(controller) ? badge(sub) : kNameTag);
-            if (sub == who) { // "You", drawn on the row above
-                items.push_back({Act::Nothing, -1});
-                buttons.push_back(square ? "[syou]" : "[you]");
-                pictures.emplace_back();
-            }
-            items.push_back({Act::Nothing, -1}); // the status tag, drawn on the row above
-            buttons.push_back(fmt::format("[{}:{}]", square ? "stag" : "tag", status));
-            pictures.emplace_back();
-            if (square) {
-                items.push_back({sub == 0 ? Act::FreePad : Act::Kick, sub});
-                buttons.push_back(sub == 0 ? kPadButton : kKickButton);
-                pictures.push_back(sub == 0 ? "textures/ui/controller_glyph" : "textures/splitscreen/cross");
-            }
-        }
-        // a saved player who is not playing: this player switches to them. Also this player's own saved local
-        // player while it plays as a Microsoft account (accounts come on top of the local players, never instead).
-        bool ownAccount = sub == who && it != clients.end() && it->second && account::own::accountOfController(it->second->getControllerId());
-        if (who != 0 && (it == clients.end() || !it->second || ownAccount)) {
-            items.push_back({Act::Join, sub});
-            buttons.push_back(localName(clients, sub, true));
-            pictures.push_back(kNameTag);
+    auto accountOf = [&](int sub) {
+        auto it = clients.find(SubClientId(sub));
+        return it != clients.end() && it->second ? account::own::accountOfController(it->second->getControllerId()) : nullptr;
+    };
+    // a player who is playing: pick to play as them, square to remove / free controller
+    auto addPlaying = [&](int sub) {
+        auto it = clients.find(SubClientId(sub));
+        if (it == clients.end() || !it->second) return;
+        auto name       = localName(clients, sub);
+        int  controller = it->second->getControllerId();
+        auto status     = sub == 0 ? "Player 1" : withPad.contains(controller) ? "Playing" : "No controller";
+        // a square button at the end of the row: remove players 2-4, or take player 1's controller if they have one
+        bool square = sub != 0 || firstPad;
+        items.push_back({Act::Swap, sub});
+        buttons.push_back(fmt::format("{}{}", square ? kRoomForSquare : "", name));
+        pictures.push_back(withPad.contains(controller) ? badge(sub) : kNameTag);
+        if (sub == who) { // "You", drawn on the row above
             items.push_back({Act::Nothing, -1});
-            buttons.push_back("[tag:Not playing]");
+            buttons.push_back(square ? "[syou]" : "[you]");
             pictures.emplace_back();
         }
-    }
-    if (who != 0) { // the Microsoft accounts this PC remembers for split-screen players, when not playing
+        items.push_back({Act::Nothing, -1}); // the status tag, drawn on the row above
+        buttons.push_back(fmt::format("[{}:{}]", square ? "stag" : "tag", status));
+        pictures.emplace_back();
+        if (square) {
+            items.push_back({sub == 0 ? Act::FreePad : Act::Kick, sub});
+            buttons.push_back(sub == 0 ? kPadButton : kKickButton);
+            pictures.push_back(sub == 0 ? "textures/ui/controller_glyph" : "textures/splitscreen/cross");
+        }
+    };
+    auto addRow = [&](Act act, int value, std::string const& name) { // someone not playing: this player switches to them
+        items.push_back({act, value});
+        buttons.push_back(name);
+        pictures.push_back(kNameTag);
+        items.push_back({Act::Nothing, -1});
+        buttons.push_back("[tag:Not playing]");
+        pictures.emplace_back();
+    };
+    // Player 1, then the Microsoft accounts (playing, then the ones this PC remembers), then the saved local players.
+    addPlaying(0);
+    for (int sub = 1; sub <= 3; ++sub)
+        if (accountOf(sub)) addPlaying(sub);
+    if (who != 0) {
         std::set<std::string> playing;
-        for (auto& [sub, c] : clients)
-            if (c)
-                if (auto account = account::own::accountOfController(c->getControllerId())) playing.insert(account->gamertag);
+        for (int sub = 1; sub <= 3; ++sub)
+            if (auto account = accountOf(sub)) playing.insert(account->gamertag);
         auto saved = account::own::savedSlots();
         for (int i = 0; i < int(saved.size()); ++i)
-            if (!playing.contains(saved[i].gamertag)) {
-                items.push_back({Act::Account, i});
-                buttons.push_back(saved[i].gamertag);
-                pictures.push_back(kNameTag);
-                items.push_back({Act::Nothing, -1});
-                buttons.push_back("[tag:Not playing]");
-                pictures.emplace_back();
-            }
+            if (!playing.contains(saved[i].gamertag)) addRow(Act::Account, i, saved[i].gamertag);
+    }
+    for (int sub = 1; sub <= 3; ++sub) {
+        bool here = clients.contains(SubClientId(sub)) && clients.at(SubClientId(sub));
+        if (here && !accountOf(sub)) addPlaying(sub);
+        // not playing, or its place is taken by this player's own account (accounts come on top of the local players)
+        else if (who != 0 && (!here || sub == who)) addRow(Act::Join, sub, localName(clients, sub, true));
     }
     items.push_back({Act::Done, -1});
     buttons.push_back("[d]");
@@ -3116,6 +3119,7 @@ static void joinAs(IMinecraftGame& game, int controllerId, int sub) {
         if (auto account = account::own::accountOfController(controllerId)) gSubName[sub] = account->gamertag;
         else gSubName.erase(sub);
     }
+    allowJoinFor(game, controllerId); // the game only lets the controller it last allowed join (a signed-out one too)
     gWantedSub = sub;
     gNoMenuFor.insert(sub);
     note("picker: controller {} joins as saved player {}", controllerId, sub);
