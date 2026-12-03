@@ -1,5 +1,5 @@
 format = 4
-id = "github.com/SnakyWarrior/SplitScreenMod"
+id = "github.com/SnakyWarrior/Bedrock-Splitscreen"
 version = "1.4.0"
 
 [info]
@@ -16,4 +16,4 @@ platform = "win-x64"
 
 [[variants."".assets]]
 type = "mcmod"
-urls = ["https://github.com/SnakyWarrior/SplitScreenMod/releases/download/v{{version}}/SplitScreenMod-client-windows-x64.zip"]
+urls = ["https://github.com/SnakyWarrior/Bedrock-Splitscreen/releases/download/v{{version}}/SplitScreenMod-client-windows-x64.zip"]
