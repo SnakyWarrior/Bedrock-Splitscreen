@@ -359,6 +359,7 @@ namespace account::own {
 int                                 slotsPlaying();
 bool                                controllerSignedIn(int controller);
 void                                signOutController(int controller);
+void                                lendPersonaAuth(std::string const& header);
 std::pair<uint64_t, std::string>    savedAccount(int index); // xuid 0 when there is none
 } // namespace account::own
 static void  freeFirstPad(IMinecraftGame& game, void* pad);
@@ -1595,6 +1596,7 @@ struct SlotAccount {
     std::map<std::string, std::pair<std::string, int64_t>>      xsts; // relyingParty -> {"XBL3.0 x=..." header, fetched at}
     std::string                                                 mcToken; // Minecraft services "MCToken ..." from session/start
     std::string appearance; // its Dressing Room look: the JSON array the persona service calls "universalApp"
+    std::string pfid;       // its PlayFab id, lower case (the persona service and repository know accounts by it)
 };
 static std::mutex  gSessionBodyLock;
 static std::string gSessionBody; // the game's own session/start request (its device block and PlayFab ticket)
@@ -1680,6 +1682,7 @@ static std::string slotMinecraftSession(std::shared_ptr<SlotAccount> const& slot
     note("account: Minecraft services session of {}: HTTP {}{}", slot->gamertag, status, header.empty() ? fmt::format(", answer {}", body.substr(0, 300)) : "");
     if (status != 200 || header.empty()) return {};
     slot->mcToken = header;
+    slot->pfid    = pfid;
     { // the account's Dressing Room appearance, so its player wears its own skin
         std::wstring auth = L"Authorization: ";
         for (char ch : header) auth += wchar_t(static_cast<unsigned char>(ch));
@@ -1830,7 +1833,38 @@ static void announceChange() {
 // real id: libHttpClient's HCHttpCallRequestSetUrl(call, method, url) gets the own id put in.
 // The Xbox services run inside the Game Runtime, below libHttpClient's hooks: the own id is put into their web
 // requests at the WinHTTP calls (the address and the request body; both ids are 16 digits long).
-static ll::memory::FuncPtr gWhConnect = nullptr, gWhOpen = nullptr, gWhSend = nullptr, gWhWrite = nullptr;
+static ll::memory::FuncPtr gWhConnect = nullptr, gWhOpen = nullptr, gWhSend = nullptr, gWhWrite = nullptr, gWhHeaders = nullptr;
+// An account player's Dressing Room profiles: the game asks the persona service for "the signed-in user's" profiles
+// (appearance/retrieve, the user known only by the Authorization header), always with player 1's sign-in. When the
+// account's player starts loading its profiles (see playFabIdDetour), its own sign-in is lent to the next such request.
+// shortcut: matched by time (the next retrieve within 20 s), not by caller; player 1 reloads its profiles only at start.
+static std::mutex                            gLendLock;
+static std::string                           gLentAuth;
+static std::chrono::steady_clock::time_point gLentUntil;
+static std::set<void*>                       gLentRequests;
+void lendPersonaAuth(std::string const& header) {
+    std::lock_guard lock(gLendLock);
+    gLentAuth  = header;
+    gLentUntil = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+}
+static std::string gLentForRequest; // the sign-in taken by the lent request
+static bool lentRequest(void* request) {
+    std::lock_guard lock(gLendLock);
+    return gLentRequests.contains(request);
+}
+// "Authorization: ..." in a header block replaced by the lent one (CRLF separated lines).
+static std::wstring withLentAuth(std::wstring headers) {
+    std::string auth;
+    {
+        std::lock_guard lock(gLendLock);
+        auth = gLentForRequest;
+    }
+    auto at = headers.find(L"Authorization:");
+    if (at == std::wstring::npos || auth.empty()) return headers;
+    auto end = headers.find(L"\r\n", at);
+    headers.replace(at, (end == std::wstring::npos ? headers.size() : end) - at, L"Authorization: " + std::wstring(auth.begin(), auth.end()));
+    return headers;
+}
 static std::mutex          gHostLock;
 static std::map<void*, std::wstring> gHosts;
 static std::set<void*>               gAuthRequests;
@@ -1871,6 +1905,15 @@ static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* 
         std::lock_guard lock(gHostLock);
         gAuthRequests.insert(request);
     }
+    if (request && host.find(L"persona") != std::wstring::npos && path.find(L"/appearance/retrieve") != std::wstring::npos) {
+        std::lock_guard lock(gLendLock);
+        if (!gLentAuth.empty() && std::chrono::steady_clock::now() < gLentUntil) {
+            gLentRequests.insert(request);
+            gLentForRequest = gLentAuth;
+            gLentAuth.clear(); // one request
+            note("persona: the Dressing Room profiles request goes with the account player's own sign-in");
+        }
+    }
     return request;
 }
 // Research: requests to Minecraft's authorization service (the multiplayer token), their bodies and answers with
@@ -1908,8 +1951,23 @@ static void rewriteBody(void* data, uint32_t size) {
             i += uint32_t(from.size()) - 1;
         }
 }
+static int whHeadersDetour(void* request, wchar_t const* headers, uint32_t length, uint32_t modifiers) {
+    using Fn = int (*)(void*, wchar_t const*, uint32_t, uint32_t);
+    if (headers && lentRequest(request)) {
+        auto own = withLentAuth(length == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, length));
+        note("persona: lent sign-in put into the added headers ({})", own.find(L"Authorization:") != std::wstring::npos ? "has Authorization" : "no Authorization");
+        return reinterpret_cast<Fn>(gWhHeaders)(request, own.c_str(), uint32_t(-1), modifiers);
+    }
+    return reinterpret_cast<Fn>(gWhHeaders)(request, headers, length, modifiers);
+}
 static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersLength, void* optional, uint32_t optionalLength, uint32_t total, uintptr_t context) {
     rewriteBody(optional, optionalLength);
+    if (headers && headersLength && lentRequest(request)) {
+        auto own = withLentAuth(headersLength == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, headersLength));
+        note("persona: lent sign-in in the sent headers ({})", own.find(L"Authorization:") != std::wstring::npos ? "has Authorization" : "no Authorization");
+        return reinterpret_cast<int (*)(void*, wchar_t const*, uint32_t, void*, uint32_t, uint32_t, uintptr_t)>(gWhSend)(
+            request, own.c_str(), uint32_t(-1), optional, optionalLength, total, context);
+    }
     if (optional && optionalLength && isAuthRequest(request)) note("login: auth request {}", shapeOf(static_cast<char const*>(optional), optionalLength));
     if (optional && optionalLength && optionalLength < 4096) { // research: the session/start body, with long values cut
         std::string body(static_cast<char const*>(optional), optionalLength);
@@ -2177,6 +2235,7 @@ static void install() {
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpConnect")), &whConnectDetour, &gWhConnect);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpOpenRequest")), &whOpenDetour, &gWhOpen);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpSendRequest")), &whSendDetour, &gWhSend);
+        hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpAddRequestHeaders")), &whHeadersDetour, &gWhHeaders);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpWriteData")), &whWriteDetour, &gWhWrite);
         hookFn(reinterpret_cast<uintptr_t>(GetProcAddress(lib, "WinHttpReadData")), &whReadDetour, &gWhRead);
     }
@@ -2872,6 +2931,26 @@ static void* personaOnUserDetour(void* self, void* out, int type, void* look, st
 static void* createPersonaDetour(void* self, void* out, int type, void* look, std::string const* pfid, void* callback) {
     if (!pfid || !pfid->empty()) note("persona: createPersona type {} PlayFab id '{}' from{}", type & 0xFF, pfid ? *pfid : "", callers());
     return reinterpret_cast<void* (*)(void*, void*, int, void*, std::string const*, void*)>(gCreatePersonaOrig)(self, out, type, look, pfid, callback);
+}
+
+// Every player's PersonaClient (Dressing Room profiles) asks PersonaClient::getPlayFabIdFromUser (1.26.60 rva 25ADCB0:
+// this, std::string* out) for its PlayFab id, which is always the primary user's (player 1's). An account player's
+// gets its account's, so the game loads and keeps that account's own profiles. PersonaClient +0x228 is its controller.
+static ll::memory::FuncPtr gPlayFabIdOrig = nullptr;
+static std::string* playFabIdDetour(void* self, std::string* out) {
+    auto r          = reinterpret_cast<std::string* (*)(void*, std::string*)>(gPlayFabIdOrig)(self, out);
+    int  controller = *reinterpret_cast<int const*>(reinterpret_cast<uintptr_t>(self) + 0x228);
+    auto account    = account::own::accountOfController(controller);
+    if (account && !account->pfid.empty() && !account->mcToken.empty()) *out = account->pfid;
+    static std::mutex                   lock;
+    static std::map<void*, std::string> seen;
+    std::lock_guard                     guard(lock);
+    if (auto& last = seen[self]; last != *out) {
+        last = *out;
+        note("persona: PersonaClient {} (controller {}) uses PlayFab id '{}' from{}", self, controller, *out, callers());
+        if (account && *out == account->pfid) account::own::lendPersonaAuth(account->mcToken);
+    }
+    return r;
 }
 
 // "Login with Xbox" in the player picker: this controller's own Microsoft account, through the mod's own browser
@@ -3762,6 +3841,8 @@ bool MyMod::enable() {
                      &gCreatePersonaOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25C3400), reinterpret_cast<ll::memory::FuncPtr>(&personaOnUserDetour),
                      &gPersonaOnUserOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25ADCB0), reinterpret_cast<ll::memory::FuncPtr>(&playFabIdDetour),
+                     &gPlayFabIdOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
