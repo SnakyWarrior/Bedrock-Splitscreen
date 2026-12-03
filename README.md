@@ -12,29 +12,30 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 
 ## Features
 
-- **Choose who plays.** Press start on a free controller: the screen splits and the new player's part stays black with a menu until you choose a saved local player (each keeps their own inventory), player 1, or a player whose controller was lost. The menu closes by itself after 10 seconds.
-- **Split screen menu.** The name tag button in the pause menu opens it: pick the layout (top and bottom or side by side), take another player's place, remove a player, or take player 1's controller away so it can choose another player.
-- **Looks like the game's new UI.** Every player has a P1-P4 picture in their own colour, and tags show who is playing, who has no controller and who you are.
-- **The first controller is player 1's.** It works in the menus and in the world as in the game. To use it for another player, press the red controller button in the pause menu (or the one in the Split screen menu): it then waits for Start to choose who plays with it. When you leave the world it goes back to player 1, so it works in the main menu again.
+- **Choose who plays.** Press Start on a free controller: a **Choose your player** menu opens at once, even while the game is paused (the world keeps running). Pick a saved local player (each keeps their own inventory), a Microsoft account, **Login with Xbox**, or a player already playing to take them over. The menu closes by itself after 10 seconds; the countdown is next to the title.
+- **A menu of its own, in the game's Ore UI look.** Press **Home** (the Xbox / PS button) on a playing controller: the Split screen menu opens on that player's part of the screen, with a **Players** and a **Settings** tab (LB / RB). Pick a player to swap places, the red X to remove them, the red controller button to take player 1's controller away, or the layout (top and bottom or side by side).
+- **Every controller its own menu.** Only the controller that opened a menu moves it, and its player stands still meanwhile. Several players can have their menu open at the same time.
+- **Looks like the game.** The menu is drawn from the game's own Ore UI pictures and fonts, pixel for pixel at the game's interface scale. Your own row looks pressed and shows the map arrow, the other players the square marker of the locator bar, each in their colour in the game.
+- **The first controller is player 1's.** It works in the menus and in the world as in the game. To use it for another player, press the red controller button next to player 1 in the Split screen menu: it then waits for Start to choose who plays with it. When you leave the world it goes back to player 1, so it works in the main menu again.
 - **One controller per player.** A controller that reconnects can pick up the player who lost theirs. A player whose controller stays disconnected for 20 seconds leaves; the game's "Controller lost connection" prompt counts down the seconds.
 - **In your language.** The menus follow the game's language: English, Greek, Chinese (simplified and traditional), Japanese, Korean, German, French, Spanish, Portuguese, Russian, Ukrainian, Italian, Polish and Turkish.
-- **Every player with their own Microsoft account.** Players 2-4 can sign in with their own account from the player menu and play as themselves: their own gamertag, their own character in the world (inventory and progress), as if they joined from another device. The 4 local players stay available next to the accounts.
+- **Every player with their own Microsoft account.** Players 2-4 can sign in with their own account from the player menu and play as themselves: their own gamertag, their own character in the world (inventory and progress), their own Dressing Room look and purchases, as if they joined from another device. The 4 local players stay available next to the accounts.
 - **Each game instance with its own account, apart from the Xbox app.** With `"ownAccount": true`, player 1 signs in with an account that belongs to this game instance only. The Xbox app's account is not used or changed, so every LeviLauncher instance can run with a different account at the same time.
 - **Made to survive updates.** The mod finds the places it needs by the shape of the game code, not by fixed addresses, so a new game version normally needs only a rebuild against the matching LeviLamina.
 
 ## Screenshots
 
-**A new controller chooses who plays.** The screen splits, and the new player's part stays black with this menu until you pick someone (it closes by itself after 10 seconds): sign in with Xbox, one of the Microsoft accounts this PC remembers, or a local player:
+**A free controller presses Start: Choose your player.** Sign in with Xbox, one of the Microsoft accounts this PC remembers, or a local player. A player who is already playing (square marker) can be taken over. It closes by itself after 10 seconds:
 
-![Choose your player](docs/menu-choose.webp)
+![Choose your player](docs/menu-choose.png)
 
-**The Split screen menu**, from the pause menu: the layout, the players with their status, the accounts and local players to switch to, removing a player (X). Here player 4 plays as their own account, DragonBorn47180, with its own name and skin:
+**Home opens the Split screen menu** on that player's part of the screen. The Players tab: your own row looks pressed, the red buttons free player 1's controller or remove a player:
 
-![Split screen menu](docs/menu-splitscreen.webp)
+![Split screen menu, Players](docs/menu-players.png)
 
-**The name tag button** in the pause menu opens it:
+**The Settings tab** (RB): the split screen layout:
 
-<p align="center"><img src="docs/menu-pause.png" alt="Pause menu with the Split screen button" width="320"></p>
+![Split screen menu, Settings](docs/menu-settings.png)
 
 ## Requirements
 
@@ -58,9 +59,9 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 ## How to play
 
 1. Start the game and enter a world (with keyboard and mouse, or a controller).
-2. Press start on another controller. The screen splits and that player's part shows a menu: pick who plays with that controller.
+2. Press Start on another controller. **Choose your player** opens: pick who plays with that controller.
 3. Repeat for players 3 and 4.
-4. In the pause menu, press the name tag button under Save & Quit to change the layout, swap or remove players.
+4. Press **Home** (the Xbox / PS button) on a player's controller to open the Split screen menu: change the layout, swap or remove players. LB / RB switch tabs, A picks, B closes.
 
 To leave, press the red X next to the player in the Split screen menu, or unplug or switch off that controller: the "Controller lost connection" prompt counts down, and after 20 seconds the player is removed. Plug a controller back in before that to pick up the player again.
 
@@ -76,7 +77,7 @@ The mod remembers the accounts signed in this way. Next time they are listed in 
 
 The accounts are saved in `players.txt` next to the mod. It holds sign-in tokens: do not share it. Delete a line (or the whole file) to forget an account.
 
-Not yet supported for account players: the achievements button in the pause menu, and skins bought by that account (the Dressing Room on PC shows player 1's purchases).
+Not yet supported for account players: the achievements button in the pause menu.
 
 ## Settings
 
@@ -116,4 +117,4 @@ Keeping it working takes time: every game update can break it, new versions need
 
 [GPL-3.0](LICENSE) © SnakyWarrior. This mod is not affiliated with Mojang or Microsoft.
 
-The menu colours and the cross icon come from [Spectrollay-OreUI](https://github.com/Spectrollay-OreUI/OreUI) (MIT, © 2020 Spectrollay). The Ore UI button and radio textures come from [bedrock-core/ui](https://github.com/bedrock-core/ui) (MIT, © 2026 bedrock-core; licence in `resource_packs/SplitScreenUI/textures/ui/ore-styled/`).
+The Split screen menu is drawn with [Dear ImGui](https://github.com/ocornut/imgui) (MIT) from the game's own Ore UI pictures and Minecraft fonts, read from the installed game at run time (not shipped with the mod). Older menu colours and the cross icon come from [Spectrollay-OreUI](https://github.com/Spectrollay-OreUI/OreUI) (MIT, © 2020 Spectrollay). The Ore UI button and radio textures come from [bedrock-core/ui](https://github.com/bedrock-core/ui) (MIT, © 2026 bedrock-core; licence in `resource_packs/SplitScreenUI/textures/ui/ore-styled/`).

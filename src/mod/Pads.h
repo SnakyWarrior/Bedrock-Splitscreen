@@ -5,13 +5,13 @@
 
 // The controllers' buttons, read by the mod itself (see Pads.cpp).
 namespace pads {
-constexpr uint16_t kUp = 0x0001, kDown = 0x0002, kStart = 0x0010, kHome = 0x0400, kA = 0x1000, kB = 0x2000;
+constexpr uint16_t kUp = 0x0001, kDown = 0x0002, kLeft = 0x0004, kRight = 0x0008, kStart = 0x0010, kLB = 0x0100, kRB = 0x0200,
+                   kHome = 0x0400, kA = 0x1000, kB = 0x2000;
 struct Pad {
     int      index     = -1; // XInput user index
     bool     connected = false;
     uint16_t vid = 0, pid = 0;
-    uint16_t buttons = 0;
-    int16_t  stickY  = 0;
+    uint16_t buttons = 0; // the left stick pushed far counts as the d-pad
 };
 // Polls on its own thread; onPress gets each newly pressed set of buttons (called on that thread).
 void             start(std::function<void(Pad const&, uint16_t pressed)> onPress);

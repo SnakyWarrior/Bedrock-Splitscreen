@@ -64,8 +64,10 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                     had[i]              = here;
                     gPads[i].index      = int(i);
                     gPads[i].connected  = here;
-                    gPads[i].buttons    = here ? s.Gamepad.wButtons : 0;
-                    gPads[i].stickY     = here ? s.Gamepad.sThumbLY : 0;
+                    auto& g             = s.Gamepad;
+                    gPads[i].buttons    = !here ? 0
+                                                : uint16_t(g.wButtons | (g.sThumbLY > 20000 ? kUp : 0) | (g.sThumbLY < -20000 ? kDown : 0)
+                                                           | (g.sThumbLX < -20000 ? kLeft : 0) | (g.sThumbLX > 20000 ? kRight : 0));
                     pad                 = gPads[i];
                     onPress             = gOnPress;
                 }

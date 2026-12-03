@@ -1,13 +1,22 @@
 // The mod's own menu, drawn with Dear ImGui over the whole game window (every split-screen player's part), instead of
 // a game form that needs a player in the world to show it. The game presents through DXGI on Direct3D 12: Present
 // draws the menu into the back buffer just before the game's own Present, on the game's direct command queue (taken
-// from ID3D12CommandQueue::ExecuteCommandLists). The menu takes no input from the window: the mod moves the selection.
+// from ID3D12CommandQueue::ExecuteCommandLists). It looks like the game's Ore UI: its buttons and tabs are drawn texel by
+// texel from the game's own Ore UI images (data/gui/dist/hbui), in the game's own fonts. Only one controller moves it.
 #include "mod/Overlay.h"
+#include "mod/Pads.h"
 
 #include <d3d12.h>
 #include <dxgi1_4.h>
+#include <wincodec.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cfloat>
+#include <filesystem>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -25,11 +34,16 @@ namespace overlay {
 namespace {
 void note(std::string const& text) { my_mod::noteText(text); }
 
-std::mutex               gLock; // the menu shown, set on the client thread and read on the render thread
-bool                     gVisible = false;
-std::string              gTitle;
-std::vector<std::string> gItems;
-int                      gSelected = 0;
+std::mutex gLock; // the menus, set from the controllers' thread and read on the render thread
+struct Open {
+    Menu menu;
+    Pick pick;
+    int  focus = -1, number = 0;
+    bool focusSquare = false;
+};
+std::map<int, Open> gOpen; // controller -> its menu (each controller has its own)
+int                 gSerial = 0;
+std::wstring gShotPath; // a screenshot of the next frame goes here (then cleared)
 
 void* gPresentOrig = nullptr, *gPresent1Orig = nullptr, *gResizeOrig = nullptr, *gResize1Orig = nullptr,
                     *gExecuteOrig = nullptr;
@@ -89,6 +103,7 @@ bool takeBuffers(IDXGISwapChain3* chain) {
     return true;
 }
 
+void loadFonts();
 bool init(IDXGISwapChain3* chain) {
     auto queue = gQueue.load();
     if (!queue) return false; // no queue seen yet: try again next frame
@@ -126,48 +141,341 @@ bool init(IDXGISwapChain3* chain) {
     info.SrvDescriptorAllocFn = srvAlloc;
     info.SrvDescriptorFreeFn  = srvFree;
     if (!ImGui_ImplDX12_Init(&info)) return false;
-    auto& style            = ImGui::GetStyle();
-    style.WindowRounding   = 0;
-    style.WindowBorderSize = 2;
-    style.Colors[ImGuiCol_WindowBg] = ImVec4(0.11f, 0.11f, 0.12f, 0.94f);
-    style.Colors[ImGuiCol_Border]   = ImVec4(0.05f, 0.05f, 0.05f, 1);
+    loadFonts();
     note(fmt::format("overlay: ready ({} buffers, format {}, {}x{})", desc.BufferCount, int(desc.BufferDesc.Format),
                      desc.BufferDesc.Width, desc.BufferDesc.Height));
     gFailed = false;
     return gReady = true;
 }
 
-void drawMenu(float width, float height) {
-    std::lock_guard lock(gLock);
-    float           scale = height / 720.0f;
-    ImGui::GetStyle().FontScaleMain = 1.6f * scale;
-    ImGui::SetNextWindowPos(ImVec2(width / 2, height / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(360 * scale, 0), ImVec2(width * 0.8f, height * 0.9f));
-    ImGui::Begin("##splitscreen", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoInputs
-                     | ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
-    ImGui::TextUnformatted(gTitle.c_str());
-    ImGui::Separator();
-    for (int i = 0; i < int(gItems.size()); ++i) {
-        bool selected = i == gSelected;
-        auto pos      = ImGui::GetCursorScreenPos();
-        auto size     = ImGui::CalcTextSize(gItems[i].c_str());
-        float rowWidth = ImGui::GetContentRegionAvail().x;
-        auto  pad      = 6 * scale;
-        ImGui::GetWindowDrawList()->AddRectFilled(
-            pos,
-            ImVec2(pos.x + std::max(rowWidth, size.x + 2 * pad), pos.y + size.y + 2 * pad),
-            selected ? IM_COL32(60, 133, 39, 255) : IM_COL32(72, 72, 76, 255)
-        );
-        if (selected)
-            ImGui::GetWindowDrawList()->AddRect(pos, ImVec2(pos.x + std::max(rowWidth, size.x + 2 * pad), pos.y + size.y + 2 * pad),
-                                                IM_COL32(255, 255, 255, 255), 0, 0, 2 * scale);
-        ImGui::SetCursorScreenPos(ImVec2(pos.x + pad, pos.y + pad));
-        ImGui::TextUnformatted(gItems[i].c_str());
-        ImGui::SetCursorScreenPos(ImVec2(pos.x, pos.y + size.y + 2 * pad + 4 * scale));
+// ---- The Ore UI look ----
+// Images are kept as pixels and drawn as one rectangle per texel run: sharp at any size, no textures to upload.
+struct Image {
+    int                   w = 0, h = 0;
+    std::vector<uint32_t> rgba; // R in the low byte (as ImU32)
+};
+Image const& image(std::string const& path) {
+    static std::map<std::string, Image> cache; // render thread only
+    if (auto it = cache.find(path); it != cache.end()) return it->second;
+    Image&                 img     = cache[path];
+    IWICImagingFactory*    factory = nullptr;
+    IWICBitmapDecoder*     decoder = nullptr;
+    IWICBitmapFrameDecode* frame   = nullptr;
+    IWICFormatConverter*   convert = nullptr;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    std::wstring wide(path.begin(), path.end());
+    UINT         w = 0, h = 0;
+    if (!path.empty() && SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))
+        && SUCCEEDED(factory->CreateDecoderFromFilename(wide.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &decoder))
+        && SUCCEEDED(decoder->GetFrame(0, &frame)) && SUCCEEDED(factory->CreateFormatConverter(&convert))
+        && SUCCEEDED(convert->Initialize(frame, GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0, WICBitmapPaletteTypeCustom))
+        && SUCCEEDED(convert->GetSize(&w, &h))) {
+        img.rgba.resize(size_t(w) * h);
+        if (SUCCEEDED(convert->CopyPixels(nullptr, w * 4, UINT(img.rgba.size() * 4), reinterpret_cast<BYTE*>(img.rgba.data()))))
+            img.w = int(w), img.h = int(h);
+        else img.rgba.clear();
     }
-    ImGui::Dummy(ImVec2(0, 0));
-    ImGui::End();
+    if (!img.w && !path.empty()) note(fmt::format("overlay: picture {} not found", path));
+    // Ore UI pictures are pixel art scaled up (each pixel a k x k block): kept at one value per real pixel, so every
+    // picture's pixels are the menu's own size
+    for (int k = 8; k >= 2 && img.w; --k) {
+        if (img.w % k || img.h % k || std::max(img.w, img.h) / k < 12) continue; // icons keep at least 12 pixels
+        bool blocks = true;
+        for (int y = 0; y < img.h && blocks; ++y)
+            for (int x = 0; x < img.w && blocks; ++x)
+                blocks = img.rgba[size_t(y) * img.w + x] == img.rgba[size_t(y / k * k) * img.w + x / k * k];
+        if (!blocks) continue;
+        Image reduced{img.w / k, img.h / k, {}};
+        for (int y = 0; y < reduced.h; ++y)
+            for (int x = 0; x < reduced.w; ++x) reduced.rgba.push_back(img.rgba[size_t(y * k) * img.w + x * k]);
+        img = std::move(reduced);
+        break;
+    }
+    for (IUnknown* u : std::initializer_list<IUnknown*>{convert, frame, decoder, factory})
+        if (u) u->Release();
+    return img;
+}
+
+// The game's Ore UI images have a hash in their names (e.g. pressable_elevated_primary_default-7a6e2e....png).
+std::string oreAsset(std::string const& name) {
+    static std::map<std::string, std::string> found;
+    if (auto it = found.find(name); it != found.end()) return it->second;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("data/gui/dist/hbui/assets", ec)) {
+        auto file = e.path().filename().string();
+        if (file.size() == name.size() + 25 && file.starts_with(name + "-") && file.ends_with(".png"))
+            return found[name] = e.path().string();
+    }
+    return found[name] = "";
+}
+
+// A rectangle in screen pixels, from a texel grid: columns/rows [x0, x1) of image `img`, each texel `s` pixels.
+void texels(ImDrawList* dl, Image const& img, float const* xs, float const* ys, uint32_t tint = 0) {
+    auto tinted = [tint](uint32_t c) { // ImU32 is ABGR; tint is 0xRRGGBB
+        if (!tint) return c;
+        auto ch = [&](int shift, int tintShift) { return ((c >> shift & 255) * (tint >> tintShift & 255) / 255) << shift; };
+        return (c & 0xFF000000) | ch(0, 16) | ch(8, 8) | ch(16, 0);
+    };
+    for (int y = 0; y < img.h; ++y)
+        for (int x = 0; x < img.w;) {
+            uint32_t c   = img.rgba[size_t(y) * img.w + x];
+            int      end = x + 1;
+            while (end < img.w && img.rgba[size_t(y) * img.w + end] == c) ++end;
+            if (c >> 24) dl->AddRectFilled(ImVec2(xs[x], ys[y]), ImVec2(xs[end], ys[y + 1]), tinted(c));
+            x = end;
+        }
+}
+float gT = 2; // screen pixels per menu pixel, this frame
+// centred in a size x size square, one picture pixel a menu pixel (fewer screen pixels only if it would not fit)
+void picture(ImDrawList* dl, std::string const& path, ImVec2 at, float size, uint32_t tint = 0) {
+    auto& img = image(path);
+    if (!img.w) return;
+    float s = std::min(gT, size / float(std::max(img.w, img.h)));
+    if (s >= 1) s = std::floor(s);
+    std::vector<float> xs(img.w + 1), ys(img.h + 1);
+    for (int i = 0; i <= img.w; ++i) xs[i] = std::round(at.x + (size - img.w * s) / 2 + i * s);
+    for (int i = 0; i <= img.h; ++i) ys[i] = std::round(at.y + (size - img.h * s) / 2 + i * s);
+    texels(dl, img, xs.data(), ys.data(), tint);
+}
+// A nine-slice image stretched over [a, b] (its centre texel row and column stretch), each texel `s` pixels; its
+// top slice is as wide as the side ones and the bottom one takes the rest (the Ore UI images' shadow).
+void nine(ImDrawList* dl, std::string const& path, ImVec2 a, ImVec2 b, float s) {
+    auto& img = image(path);
+    if (!img.w) return dl->AddRectFilled(a, b, IM_COL32(72, 73, 74, 255));
+    int   side = (img.w - 1) / 2, top = side; // the bottom slice: the rest
+    std::vector<float> xs(img.w + 1), ys(img.h + 1);
+    for (int i = 0; i <= img.w; ++i) xs[i] = i <= side ? a.x + i * s : b.x - (img.w - i) * s;
+    for (int i = 0; i <= img.h; ++i) ys[i] = i <= top ? a.y + i * s : b.y - (img.h - i) * s;
+    texels(dl, img, xs.data(), ys.data());
+}
+// An Ore UI button: kind "neutral", "secondary", "primary" or "destructive"; focused ones get the white frame around.
+void button(ImDrawList* dl, char const* kind, bool focused, ImVec2 a, ImVec2 b, float t) {
+    if (focused) nine(dl, oreAsset(fmt::format("pressable_elevated_{}_focused", kind)), ImVec2(a.x - t, a.y - t), ImVec2(b.x + t, b.y + t), t);
+    else nine(dl, oreAsset(fmt::format("pressable_elevated_{}_default", kind)), a, b, t);
+}
+
+ImFont* gFont  = nullptr; // Minecraft Seven, the Ore UI's own
+ImFont* gTitle = nullptr; // Minecraft Ten, its headings
+ImU32   rgb(uint32_t c, int alpha = 255) { return IM_COL32((c >> 16) & 255, (c >> 8) & 255, c & 255, alpha); }
+ImVec2  measure(ImFont* f, float size, std::string const& text) { return f->CalcTextSizeA(size, FLT_MAX, 0, text.c_str()); }
+void    text(ImDrawList* dl, ImFont* f, float size, ImVec2 at, uint32_t color, std::string const& s) {
+    dl->AddText(f, size, ImVec2(std::round(at.x), std::round(at.y)), rgb(color), s.c_str());
+}
+
+void loadFonts() {
+    auto&       io = ImGui::GetIO();
+    std::string seven, ten;
+    std::error_code ec;
+    for (auto& e : std::filesystem::directory_iterator("data/gui/dist/hbui/fonts", ec)) {
+        auto file = e.path().filename().string();
+        if (file.starts_with("Minecraft-Seven-") && !file.starts_with("Minecraft-Seven-Pixel")) seven = e.path().string();
+        if (file.starts_with("Minecraft-Ten-")) ten = e.path().string();
+    }
+    ImFontConfig cfg;
+    cfg.OversampleH = cfg.OversampleV = 1;
+    cfg.PixelSnapH                    = true;
+    auto add = [&](std::string const& path) -> ImFont* {
+        ImFont* f = path.empty() ? nullptr : io.Fonts->AddFontFromFileTTF(path.c_str(), 0, &cfg);
+        if (!f) f = io.Fonts->AddFontDefault();
+        ImFontConfig merge;
+        merge.MergeMode = true; // letters the Minecraft fonts lack (Greek, Cyrillic...) come from Segoe UI
+        io.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 0, &merge);
+        return f;
+    };
+    gFont  = add(seven);
+    gTitle = add(ten);
+    note(fmt::format("overlay: fonts '{}' and '{}'", seven, ten));
+}
+
+constexpr uint32_t kOutline = 0x1E1E1F, kDark = 0x313233, kPanel = 0x48494A, kMuted = 0xB1B2B5, kLight = 0xD0D1D4;
+int rowHeight(Row::Kind k) { // in texels
+    switch (k) {
+    case Row::Kind::Header: return 12;
+    case Row::Kind::Player: return 22;
+    default: return 20;
+    }
+}
+
+// `column` of `columns`: menus over the whole window (controllers joining) stand side by side
+void drawMenu(Open const& open, float windowW, float windowH, int column, int columns) {
+    Menu m           = open.menu;
+    int  focus       = open.focus;
+    bool focusSquare = open.focusSquare;
+    if (m.tabs.empty()) return;
+    if (columns > 1) m.area[0] = float(column) / float(columns), m.area[2] = 1.f / float(columns);
+    // the part of the window it belongs to (one player's, or all of it)
+    float X = std::round(m.area[0] * windowW), Y = std::round(m.area[1] * windowH);
+    float W = std::round(m.area[2] * windowW), H = std::round(m.area[3] * windowH);
+    // sizes in texels; the panel is as tall as its tallest tab, so switching tabs does not move it
+    constexpr int kWidth = 210, kPad = 8, kGap = 4, kTitle = 24, kTabs = 22, kFooter = 18;
+    int           content = 0;
+    for (auto& tab : m.tabs) {
+        int h = 0;
+        for (auto& row : tab.rows) h += rowHeight(row.kind) + kGap;
+        content = std::max(content, h);
+    }
+    int   heightT = kTitle + (m.tabs.size() > 1 ? kTabs : 0) + kPad + content + kFooter;
+    // the game's own interface size, smaller only when that part of the window cannot fit it
+    float fit = std::min(H * 0.94f / heightT, W * 0.96f / kWidth);
+    float t   = std::min(std::max(1.f, std::round(m.scale)), fit >= 1 ? std::floor(fit) : fit);
+    gT        = t;
+    float pw = kWidth * t, ph = heightT * t;
+    float x0 = X + std::round((W - pw) / 2), y0 = Y + std::round((H - ph) / 2);
+    float body = 8 * t, tagSize = 7 * t;
+    auto  dl   = ImGui::GetForegroundDrawList();
+
+    dl->AddRectFilled(ImVec2(X, Y), ImVec2(X + W, Y + H), IM_COL32(0, 0, 0, 150));
+    dl->AddRectFilled(ImVec2(x0 - 2 * t, y0 - 2 * t), ImVec2(x0 + pw + 2 * t, y0 + ph + 2 * t), rgb(kOutline));
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), rgb(kDark));
+    // title
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + kTitle * t), rgb(kPanel));
+    dl->AddRectFilled(ImVec2(x0, y0 + kTitle * t - t), ImVec2(x0 + pw, y0 + kTitle * t), rgb(kOutline));
+    float titleSize = 12 * t;
+    auto  ts        = measure(gTitle, titleSize, m.title);
+    text(dl, gTitle, titleSize, ImVec2(x0 + (pw - ts.x) / 2, y0 + (kTitle * t - t - ts.y) / 2), 0xFFFFFF, m.title);
+    if (m.closesAt) { // seconds left, in a dark box at the title's right
+        auto left  = (m.closesAt - std::chrono::steady_clock::now().time_since_epoch().count()) / 1'000'000'000.0;
+        auto label = fmt::format("{}", std::max(0, int(std::ceil(left))));
+        auto ls    = measure(gTitle, titleSize, label);
+        float box  = kTitle * t - 7 * t;
+        ImVec2 a(x0 + pw - 4 * t - box, y0 + 3 * t), b(x0 + pw - 4 * t, y0 + 3 * t + box);
+        dl->AddRectFilled(a, b, rgb(kOutline));
+        dl->AddRectFilled(ImVec2(a.x + t, a.y + t), ImVec2(b.x - t, b.y - t), rgb(kDark));
+        text(dl, gTitle, titleSize, ImVec2((a.x + b.x - ls.x) / 2, (a.y + b.y - ls.y) / 2), left <= 3 ? 0xFF8080 : 0xFFFFFF, label);
+    }
+    float y = y0 + kTitle * t;
+    // tabs, LB / RB on either side
+    if (m.tabs.size() > 1) {
+        float glyph = 12 * t, gy = y + kPad * t / 2 + (kTabs - 4) * t / 2 - glyph / 2 + t;
+        picture(dl, "data/gui/dist/hbui/assets/LB-5e69748ac5a8affd5f8d.png", ImVec2(x0 + kPad * t / 2, gy), glyph);
+        picture(dl, "data/gui/dist/hbui/assets/RB-696e802ed4fd417759a3.png", ImVec2(x0 + pw - kPad * t / 2 - glyph, gy), glyph);
+        float left = x0 + kPad * t / 2 + glyph + 2 * t, right = x0 + pw - kPad * t / 2 - glyph - 2 * t;
+        float each = (right - left) / float(m.tabs.size());
+        for (int i = 0; i < int(m.tabs.size()); ++i) {
+            ImVec2 a(std::round(left + i * each), y + kPad * t / 2), b(std::round(left + (i + 1) * each), y + kPad * t / 2 + (kTabs - 4) * t);
+            bool   chosen = i == m.tab;
+            nine(dl, oreAsset(chosen ? "tabBar_neutral_pressed" : "tabBar_neutral_default"), a, b, t);
+            auto sz = measure(gFont, body, m.tabs[i].name);
+            float lift = chosen ? 0 : t; // the raised tab's face sits above its shadow
+            text(dl, gFont, body, ImVec2((a.x + b.x - sz.x) / 2, (a.y + b.y - sz.y) / 2 - lift), chosen ? 0xFFFFFF : kLight, m.tabs[i].name);
+        }
+        y += kTabs * t;
+    }
+    y += kPad * t / 2;
+    float left = x0 + kPad * t, right = x0 + pw - kPad * t;
+    auto& rows = m.tabs[m.tab].rows;
+    for (int i = 0; i < int(rows.size()); ++i) {
+        auto&  row = rows[i];
+        float  h   = rowHeight(row.kind) * t;
+        bool   foc = i == focus;
+        ImVec2 a(left, y), b(right, y + h);
+        float  face = (a.y + b.y) / 2 - 1.5f * t; // the middle of a raised button's face
+        switch (row.kind) {
+        case Row::Kind::Header: {
+            auto sz = measure(gFont, body, row.text);
+            text(dl, gFont, body, ImVec2(left, b.y - sz.y - t), kMuted, row.text);
+            break;
+        }
+        case Row::Kind::Radio: {
+            button(dl, "neutral", foc, a, b, t);
+            float  d = 5 * t;
+            ImVec2 c(a.x + 4 * t + d, face);
+            dl->AddQuadFilled(ImVec2(c.x, c.y - d), ImVec2(c.x + d, c.y), ImVec2(c.x, c.y + d), ImVec2(c.x - d, c.y), rgb(kOutline));
+            float e = d - 1.5f * t;
+            dl->AddQuadFilled(ImVec2(c.x, c.y - e), ImVec2(c.x + e, c.y), ImVec2(c.x, c.y + e), ImVec2(c.x - e, c.y), rgb(row.on ? 0x3C8527 : 0x6D6D6E));
+            if (row.on) {
+                float f = e - 2 * t;
+                dl->AddQuadFilled(ImVec2(c.x, c.y - f), ImVec2(c.x + f, c.y), ImVec2(c.x, c.y + f), ImVec2(c.x - f, c.y), rgb(0xFFFFFF));
+            }
+            auto sz = measure(gFont, body, row.text);
+            text(dl, gFont, body, ImVec2(c.x + d + 4 * t, face - sz.y / 2), 0xFFFFFF, row.text);
+            break;
+        }
+        case Row::Kind::Button:
+        case Row::Kind::Primary: {
+            button(dl, row.kind == Row::Kind::Primary ? "primary" : "neutral", foc, a, b, t);
+            auto sz = measure(gFont, body, row.text);
+            text(dl, gFont, body, ImVec2((a.x + b.x - sz.x) / 2, face - sz.y / 2), 0xFFFFFF, row.text);
+            break;
+        }
+        case Row::Kind::Player: {
+            if (!row.square.empty()) {
+                ImVec2 sa(b.x - h, a.y);
+                button(dl, "destructive", foc && focusSquare, sa, b, t);
+                picture(dl, row.square, ImVec2(sa.x + 4 * t, a.y + 3 * t), h - 8 * t);
+                b.x -= h + 3 * t;
+            }
+            if (row.you) { // the player this controller plays: a button held down (no shadow, its face lower)
+                a.y += 2 * t;
+                if (foc && !focusSquare) dl->AddRectFilled(ImVec2(a.x - t, a.y - t), ImVec2(b.x + t, b.y + t), rgb(0xFFFFFF));
+                nine(dl, oreAsset("pressable_secondary_pressed"), a, b, t);
+                face = (a.y + b.y) / 2;
+            } else button(dl, "secondary", foc && !focusSquare, a, b, t);
+            float x = a.x + 4 * t;
+            if (!row.icon.empty()) {
+                picture(dl, row.icon, ImVec2(x, face - 6 * t), 12 * t, row.iconTint);
+                x += 15 * t;
+            }
+            auto sz = measure(gFont, body, row.text);
+            text(dl, gFont, body, ImVec2(x, face - sz.y / 2), kOutline, row.text);
+            float tagRight = b.x - 4 * t;
+            auto  tag      = [&](std::string const& label, uint32_t fill) {
+                auto  ls = measure(gFont, tagSize, label);
+                float w = ls.x + 6 * t, th = ls.y + 2 * t;
+                ImVec2 ta(tagRight - w, face - th / 2), tb(tagRight, face + th / 2);
+                dl->AddRectFilled(ta, tb, rgb(kOutline));
+                dl->AddRectFilled(ImVec2(ta.x + t, ta.y + t), ImVec2(tb.x - t, tb.y - t), rgb(fill));
+                bool dark = ((fill >> 16 & 255) + (fill >> 8 & 255) + (fill & 255)) < 200;
+                text(dl, gFont, tagSize, ImVec2(ta.x + 3 * t, ta.y + t), dark ? 0xFFFFFF : kOutline, label);
+                tagRight = ta.x - 3 * t;
+            };
+            if (!row.tag.empty()) tag(row.tag, row.tagColor);
+            break;
+        }
+        }
+        y += h + kGap * t;
+    }
+    // what the buttons do
+    float glyph = 10 * t, fy = y0 + ph - kFooter * t + (kFooter * t - glyph) / 2;
+    float fx    = x0 + pw - kPad * t;
+    auto  hint  = [&](char const* path, std::string const& label) {
+        auto sz = measure(gFont, tagSize, label);
+        fx -= sz.x;
+        text(dl, gFont, tagSize, ImVec2(fx, fy + (glyph - sz.y) / 2), kLight, label);
+        fx -= glyph + 2 * t;
+        picture(dl, path, ImVec2(fx, fy), glyph);
+        fx -= 6 * t;
+    };
+    dl->AddRectFilled(ImVec2(x0, y0 + ph - kFooter * t), ImVec2(x0 + pw, y0 + ph - kFooter * t + t), rgb(kOutline));
+    hint("data/gui/dist/hbui/assets/B-d658c2c4557e0c9b48ed.png", "Back");
+    hint("data/gui/dist/hbui/assets/A-92ab2862d0941be634a3.png", "Select");
+}
+
+// The frame as the player sees it (menu included), as a PNG: a readback copy of the back buffer.
+void savePng(std::wstring const& path, uint8_t* pixels, UINT width, UINT height, UINT pitch) {
+    // the game leaves alpha at 0; WIC's PNG encoder takes BGRA (it quietly changes an RGBA format to that)
+    for (UINT y = 0; y < height; ++y)
+        for (UINT x = 0; x < width; ++x) {
+            auto px = pixels + y * pitch + x * 4;
+            std::swap(px[0], px[2]);
+            px[3] = 255;
+        }
+    IWICImagingFactory*    factory = nullptr;
+    IWICStream*            stream  = nullptr;
+    IWICBitmapEncoder*     encoder = nullptr;
+    IWICBitmapFrameEncode* frame   = nullptr;
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+    bool ok = SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory)))
+           && SUCCEEDED(factory->CreateStream(&stream)) && SUCCEEDED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))
+           && SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))
+           && SUCCEEDED(encoder->Initialize(stream, WICBitmapEncoderNoCache)) && SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr))
+           && SUCCEEDED(frame->Initialize(nullptr)) && SUCCEEDED(frame->SetSize(width, height))
+           && SUCCEEDED(frame->SetPixelFormat(&format)) && SUCCEEDED(frame->WritePixels(height, pitch, pitch * height, pixels))
+           && SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+    for (IUnknown* u : std::initializer_list<IUnknown*>{frame, encoder, stream, factory})
+        if (u) u->Release();
+    note(fmt::format("overlay: screenshot {} ({}x{}){}", std::string(path.begin(), path.end()), width, height, ok ? "" : " FAILED"));
 }
 
 void render(IDXGISwapChain* chain0) {
@@ -175,7 +483,14 @@ void render(IDXGISwapChain* chain0) {
     if (int n = ++calls; n == 1 || n == 600) note(fmt::format("overlay: present {} (queue {})", n, (void*)gQueue.load()));
     {
         std::lock_guard lock(gLock);
-        if (!gVisible || gFailed) return;
+        if ((gOpen.empty() && gShotPath.empty()) || gFailed) return;
+    }
+    std::wstring shot;
+    bool         visible;
+    {
+        std::lock_guard lock(gLock);
+        shot = std::exchange(gShotPath, {});
+        visible = !gOpen.empty();
     }
     IDXGISwapChain3* chain = nullptr;
     if (FAILED(chain0->QueryInterface(IID_PPV_ARGS(&chain)))) return;
@@ -200,12 +515,39 @@ void render(IDXGISwapChain* chain0) {
         gFence->SetEventOnCompletion(frame.fence, gFenceEvent);
         WaitForSingleObject(gFenceEvent, 1000);
     }
-    ImGui_ImplDX12_NewFrame();
-    auto& io       = ImGui::GetIO();
-    io.DisplaySize = ImVec2(float(bufferDesc.Width), float(bufferDesc.Height));
-    ImGui::NewFrame();
-    drawMenu(io.DisplaySize.x, io.DisplaySize.y);
-    ImGui::Render();
+    if (visible) {
+        ImGui_ImplDX12_NewFrame();
+        auto& io       = ImGui::GetIO();
+        io.DisplaySize = ImVec2(float(bufferDesc.Width), float(bufferDesc.Height));
+        ImGui::NewFrame();
+        std::vector<Open> menus;
+        {
+            std::lock_guard lock(gLock);
+            for (auto& [pad, open] : gOpen) menus.push_back({open.menu, nullptr, open.focus, open.number, open.focusSquare});
+        }
+        auto whole = [](Open const& o) { return o.menu.area[0] == 0 && o.menu.area[1] == 0 && o.menu.area[2] == 1 && o.menu.area[3] == 1; };
+        int  columns = int(std::count_if(menus.begin(), menus.end(), whole)), column = 0;
+        for (auto& o : menus) drawMenu(o, io.DisplaySize.x, io.DisplaySize.y, whole(o) ? column++ : 0, whole(o) ? columns : 1);
+        ImGui::Render();
+    }
+    ID3D12Resource*                    readback = nullptr;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    if (!shot.empty()) {
+        UINT64 total = 0;
+        gDevice->GetCopyableFootprints(&bufferDesc, 0, 1, 0, &footprint, nullptr, nullptr, &total);
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_READBACK};
+        D3D12_RESOURCE_DESC   desc{};
+        desc.Dimension        = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width            = total;
+        desc.Height           = 1;
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels        = 1;
+        desc.SampleDesc       = {1, 0};
+        desc.Layout           = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(gDevice->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                                    IID_PPV_ARGS(&readback))))
+            readback = nullptr;
+    }
 
     frame.allocator->Reset();
     gList->Reset(frame.allocator, nullptr);
@@ -215,18 +557,41 @@ void render(IDXGISwapChain* chain0) {
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
     barrier.Transition.StateAfter  = D3D12_RESOURCE_STATE_RENDER_TARGET;
-    gList->ResourceBarrier(1, &barrier);
-    gList->OMSetRenderTargets(1, &frame.rtv, FALSE, nullptr);
-    gList->SetDescriptorHeaps(1, &gSrvHeap);
-    ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), gList);
-    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-    gList->ResourceBarrier(1, &barrier);
+    if (visible) {
+        gList->ResourceBarrier(1, &barrier);
+        gList->OMSetRenderTargets(1, &frame.rtv, FALSE, nullptr);
+        gList->SetDescriptorHeaps(1, &gSrvHeap);
+        ImGui_ImplDX12_RenderDrawData(ImGui::GetDrawData(), gList);
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    }
+    if (readback) {
+        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        gList->ResourceBarrier(1, &barrier);
+        D3D12_TEXTURE_COPY_LOCATION to{readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT}, from{frame.buffer, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
+        to.PlacedFootprint   = footprint;
+        from.SubresourceIndex = 0;
+        gList->CopyTextureRegion(&to, 0, 0, 0, &from, nullptr);
+        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    }
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+    if (barrier.Transition.StateBefore != D3D12_RESOURCE_STATE_PRESENT) gList->ResourceBarrier(1, &barrier);
     gList->Close();
     ID3D12CommandList* lists[] = {gList};
     auto               queue   = gQueue.load();
     reinterpret_cast<void(STDMETHODCALLTYPE*)(ID3D12CommandQueue*, UINT, ID3D12CommandList* const*)>(gExecuteOrig)(queue, 1, lists);
     queue->Signal(gFence, ++gFenceValue);
     frame.fence = gFenceValue;
+    if (readback) {
+        gFence->SetEventOnCompletion(gFenceValue, gFenceEvent);
+        WaitForSingleObject(gFenceEvent, 2000);
+        void* data = nullptr;
+        if (SUCCEEDED(readback->Map(0, nullptr, &data))) {
+            savePng(shot, static_cast<uint8_t*>(data) + footprint.Offset, UINT(bufferDesc.Width), bufferDesc.Height,
+                    footprint.Footprint.RowPitch);
+            readback->Unmap(0, nullptr);
+        }
+        readback->Release();
+    }
 }
 
 HRESULT STDMETHODCALLTYPE presentDetour(IDXGISwapChain* self, UINT sync, UINT flags) {
@@ -303,21 +668,87 @@ void install() {
     if (window) DestroyWindow(window);
 }
 
-void show(std::string title, std::vector<std::string> items, int selected) {
+namespace {
+bool focusable(Menu const& m, int row) {
+    auto& rows = m.tabs[m.tab].rows;
+    return row >= 0 && row < int(rows.size()) && rows[row].kind != Row::Kind::Header;
+}
+int firstFocus(Menu const& m) {
+    for (int i = 0; i < int(m.tabs[m.tab].rows.size()); ++i)
+        if (focusable(m, i)) return i;
+    return -1;
+}
+} // namespace
+
+int open(int pad, Menu menu, Pick pick) {
     std::lock_guard lock(gLock);
-    gTitle    = std::move(title);
-    gItems    = std::move(items);
-    gSelected = selected;
-    gVisible  = true;
+    if (menu.tabs.empty()) return 0;
+    menu.tab   = std::clamp(menu.tab, 0, int(menu.tabs.size()) - 1);
+    auto& o    = gOpen[pad];
+    o.focus    = focusable(menu, menu.focus) ? menu.focus : firstFocus(menu);
+    o.focusSquare = false;
+    o.menu     = std::move(menu);
+    o.pick     = std::move(pick);
+    o.number   = ++gSerial;
+    return o.number;
 }
 
-void hide() {
-    std::lock_guard lock(gLock);
-    gVisible = false;
+void close(int number) {
+    std::vector<Pick> fire;
+    {
+        std::lock_guard lock(gLock);
+        for (auto it = gOpen.begin(); it != gOpen.end();)
+            if (!number || it->second.number == number) fire.push_back(std::move(it->second.pick)), it = gOpen.erase(it);
+            else ++it;
+    }
+    for (auto& f : fire)
+        if (f) f(-1, -1, false);
 }
 
-bool visible() {
+bool isOpen(int pad) {
     std::lock_guard lock(gLock);
-    return gVisible;
+    return gOpen.contains(pad);
 }
+
+void press(int pad, uint16_t b) {
+    Pick fire;
+    int  tab = -1, row = -1;
+    bool square = false;
+    {
+        std::lock_guard lock(gLock);
+        auto it = gOpen.find(pad);
+        if (it == gOpen.end()) return;
+        auto& o    = it->second;
+        auto& m    = o.menu;
+        auto& rows = m.tabs[m.tab].rows;
+        if (m.tabs.size() > 1 && (b & (pads::kLB | pads::kRB))) {
+            m.tab         = (m.tab + (b & pads::kRB ? 1 : int(m.tabs.size()) - 1)) % int(m.tabs.size());
+            o.focus       = firstFocus(m);
+            o.focusSquare = false;
+            return;
+        }
+        if (b & (pads::kUp | pads::kDown)) {
+            int step = b & pads::kUp ? -1 : 1;
+            for (int i = o.focus + step; i >= 0 && i < int(rows.size()); i += step)
+                if (focusable(m, i)) {
+                    o.focus       = i;
+                    o.focusSquare = o.focusSquare && !rows[i].square.empty();
+                    break;
+                }
+        }
+        if ((b & (pads::kLeft | pads::kRight)) && focusable(m, o.focus) && !rows[o.focus].square.empty())
+            o.focusSquare = (b & pads::kRight) != 0;
+        if (b & pads::kA && focusable(m, o.focus)) tab = m.tab, row = o.focus, square = o.focusSquare;
+        else if (!(b & pads::kB)) return;
+        fire = std::move(o.pick);
+        gOpen.erase(it);
+    }
+    if (fire) fire(tab, row, square);
+}
+
+void screenshot(std::wstring path) {
+    std::lock_guard lock(gLock);
+    gShotPath = std::move(path);
+}
+
 } // namespace overlay

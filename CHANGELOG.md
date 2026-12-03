@@ -7,20 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
+## [2.0.0] - 2026-12-04
 
-- The first controller is player 1's when a world opens (it used to wait for Start to choose a player). It comes back to player 1 whenever no world is open, even if it was given to another player or freed, so it works in the main menu.
+Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every player with their own Microsoft account.
 
 ### Added
 
-- Settings > Profile shows **Sign out** and **Switch accounts** (the game hides them on Windows); the game's next sign-in shows the Windows account picker.
+- **A new Split screen menu**, drawn by the mod over the game in the game's Ore UI look (its own pictures and Minecraft fonts, pixel for pixel at the game's interface scale):
+  - **Home** (the Xbox / PS button) opens it for a playing controller, centred on that player's part of the screen.
+  - **Players** and **Settings** tabs, switched with LB / RB. Players: swap with another player, remove one (red X), free player 1's controller (red controller button). Settings: the layout, top and bottom or side by side.
+  - Only the controller that opened it moves it, and its player stands still meanwhile. Every controller can have its own menu open at the same time.
+  - Your own row looks pressed and shows the map arrow; the other players show the square marker of the locator bar, each in their colour in the game. Players who are not playing show Ore UI's profile icon. Only "No controller" is still shown as a tag.
+- **Choose your player** opens at once when a free controller presses Start, even while the game is paused (the pause screen stays and the world keeps running, so the player joins right away). It lists Login with Xbox, the remembered accounts, the local players and the players already playing; picking a playing player takes them over and frees their controller. It closes by itself after 10 seconds, with the countdown next to the title. A controller that is joining cannot open it again until its player is in the world.
+- **Players 2-4 with their own Microsoft account.** **Login with Xbox** opens the mod's own Microsoft sign-in window (or a code at microsoft.com/link without WebView2). The player joins with that account's own token: its gamertag, its own character in the world, its Dressing Room look, saves and purchases. Signed-in accounts are remembered (`players.txt`) and listed in the menus to sign in again without a window.
 - `ownAccount` in the mod's `config.json`: each game instance can sign in with its own Microsoft account via a sign-in window in the game (or a code at microsoft.com/link as a fallback), independent of the Xbox app. Online features (Realms, friends, profile) use that account.
 - `askAccount` in the mod's `config.json` (off by default): the game shows Windows' Xbox sign-in window at start, so each game instance can use its own account instead of the Xbox app's.
+- Settings > Profile shows **Sign out** and **Switch accounts** (the game hides them on Windows); the game's next sign-in shows the Windows account picker.
 - The game's own settings show their split screen options: Video > Split Screen (top and bottom or side by side), the split screen HUD opacity and player names.
+
+### Changed
+
+- The project is now called **Bedrock Splitscreen**.
+- The first controller is player 1's when a world opens (it used to wait for Start to choose a player). It comes back to player 1 whenever no world is open, even if it was given to another player or freed, so it works in the main menu.
+- The mod reads the controllers itself (XInput), so Home works and the menus answer only their own controller.
+- Accounts are never swapped with or taken over by other players, so a sign-in never passes to someone else.
 
 ### Removed
 
+- The Split screen and controller buttons in the pause menu (Home opens the menu now), and the P1-P4 pictures and the "You", "Player 1", "Playing" and "Not playing" tags.
 - The short messages above the hotbar after menu choices.
+
+### Fixed
+
+- A player left in the world by a dropped join is sent away before the next one joins (ServerIdConflict).
+- A freed controller can join at once, without waiting for another controller to join first.
+- Picking any player in the Split screen menu swaps controllers again, accounts included.
+- A crash at world entry with account players.
 
 ## [1.4.0] - 2026-11-11
 
