@@ -2991,6 +2991,19 @@ static std::string* inventoryUrlDetour(void* self, std::string* out) {
     note("purchases: inventory address asked by {} from{}", self, callers());
     return reinterpret_cast<std::string* (*)(void*, std::string*)>(gInventoryUrlOrig)(self, out);
 }
+// research: the steps that start the inventory (1.26.60 rva 636AC20) and Minecoins (6359590) requests:
+// (a, b, std::string* moved in).
+static ll::memory::FuncPtr gInventoryStepOrig = nullptr, gBalanceStepOrig = nullptr;
+static void* inventoryStepDetour(void* a, void* b, std::string* text) {
+    note("purchases: inventory step {} {} text length {} starts '{}' from{}", a, b, text ? text->size() : 0,
+         text ? text->substr(0, 7) : "", callers());
+    return reinterpret_cast<void* (*)(void*, void*, std::string*)>(gInventoryStepOrig)(a, b, text);
+}
+static void* balanceStepDetour(void* a, void* b, std::string* text) {
+    note("purchases: Minecoins step {} {} text length {} starts '{}' from{}", a, b, text ? text->size() : 0,
+         text ? text->substr(0, 7) : "", callers());
+    return reinterpret_cast<void* (*)(void*, void*, std::string*)>(gBalanceStepOrig)(a, b, text);
+}
 static void* createPersonaDetour(void* self, void* out, int type, void* look, std::string const* pfid, void* callback) {
     if (!pfid || !pfid->empty()) note("persona: createPersona type {} PlayFab id '{}' from{}", type & 0xFF, pfid ? *pfid : "", callers());
     return reinterpret_cast<void* (*)(void*, void*, int, void*, std::string const*, void*)>(gCreatePersonaOrig)(self, out, type, look, pfid, callback);
@@ -3933,6 +3946,10 @@ bool MyMod::enable() {
                      &gPersonaOnUserOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x153BD40), reinterpret_cast<ll::memory::FuncPtr>(&inventoryUrlDetour),
                      &gInventoryUrlOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x636AC20), reinterpret_cast<ll::memory::FuncPtr>(&inventoryStepDetour),
+                     &gInventoryStepOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6359590), reinterpret_cast<ll::memory::FuncPtr>(&balanceStepDetour),
+                     &gBalanceStepOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25ADCB0), reinterpret_cast<ll::memory::FuncPtr>(&playFabIdDetour),
                      &gPlayFabIdOrig, ll::memory::HookPriority::Normal); // 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x25AC1C0), reinterpret_cast<ll::memory::FuncPtr>(&personaInitDetour),
