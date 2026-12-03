@@ -361,6 +361,7 @@ int                                 slotsPlaying();
 bool                                controllerSignedIn(int controller);
 void                                signOutController(int controller);
 void                                lendPersonaAuth(std::string const& header);
+void                                setDressingOwner(std::string const& pfid);
 std::pair<uint64_t, std::string>    savedAccount(int index); // xuid 0 when there is none
 } // namespace account::own
 static void  freeFirstPad(IMinecraftGame& game, void* pad);
@@ -1842,24 +1843,27 @@ static ll::memory::FuncPtr gWhConnect = nullptr, gWhOpen = nullptr, gWhSend = nu
 static std::mutex                            gLendLock;
 static std::string                           gLentAuth;
 static std::chrono::steady_clock::time_point gLentUntil;
-static std::set<void*>                       gLentRequests;
+static std::map<void*, std::string>         gLentRequests; // WinHTTP request -> the sign-in it goes with
+static std::string                           gDressingOwner; // PlayFab id of the player whose Dressing Room is open
 void lendPersonaAuth(std::string const& header) {
     std::lock_guard lock(gLendLock);
     gLentAuth  = header;
     gLentUntil = std::chrono::steady_clock::now() + std::chrono::seconds(20);
 }
-static std::string gLentForRequest; // the sign-in taken by the lent request
-static bool lentRequest(void* request) {
+// The Dressing Room opened last: the game makes its editing copies (profile type 10) for that player's PlayFab id.
+// Its saves (PUT /appearance) go with that player's sign-in. shortcut: one Dressing Room at a time.
+void setDressingOwner(std::string const& pfid) {
     std::lock_guard lock(gLendLock);
-    return gLentRequests.contains(request);
+    if (gDressingOwner != pfid) note("persona: the Dressing Room is now PlayFab id {}'s", pfid);
+    gDressingOwner = pfid;
+}
+static std::string lentRequest(void* request) {
+    std::lock_guard lock(gLendLock);
+    auto            it = gLentRequests.find(request);
+    return it == gLentRequests.end() ? std::string{} : it->second;
 }
 // "Authorization: ..." in a header block replaced by the lent one (CRLF separated lines).
-static std::wstring withLentAuth(std::wstring headers) {
-    std::string auth;
-    {
-        std::lock_guard lock(gLendLock);
-        auth = gLentForRequest;
-    }
+static std::wstring withLentAuth(std::wstring headers, std::string const& auth) {
     std::wstring lower = headers;
     for (auto& ch : lower) ch = wchar_t(std::towlower(ch));
     auto at = lower.find(L"authorization:"); // the game writes it in lower case
@@ -1908,15 +1912,33 @@ static void* whOpenDetour(void* connection, wchar_t const* verb, wchar_t const* 
         std::lock_guard lock(gHostLock);
         gAuthRequests.insert(request);
     }
+    if (request) { // WinHTTP hands out the same handle values again: a new request starts with no lent sign-in
+        std::lock_guard lock(gLendLock);
+        gLentRequests.erase(request);
+    }
+    std::wstring method = verb ? verb : L"GET";
     if (request && host.find(L"persona") != std::wstring::npos && path.find(L"/appearance") != std::wstring::npos
         && path.find(L"/appearance/active") == std::wstring::npos) { // the own profiles: read (retrieve) or saved
+        std::string owner;
+        {
+            std::lock_guard lock(gLendLock);
+            owner = gDressingOwner;
+        }
+        std::string token;
+        if (method != L"GET" && !owner.empty()) {
+            std::lock_guard lock(gSlotSubLock);
+            for (auto& [controller, account] : gSlotForController)
+                if (account && account->pfid == owner) token = account->mcToken;
+        }
         std::lock_guard lock(gLendLock);
-        if (!gLentAuth.empty() && std::chrono::steady_clock::now() < gLentUntil) {
-            gLentRequests.insert(request);
-            gLentForRequest = gLentAuth;
+        if (token.empty() && method == L"GET" && !gLentAuth.empty() && std::chrono::steady_clock::now() < gLentUntil) {
+            token = gLentAuth;
             gLentAuth.clear(); // one request
+        }
+        if (!token.empty()) {
+            gLentRequests[request] = token;
             std::string line;
-            for (wchar_t c : std::wstring(verb ? verb : L"GET") + L" " + path.substr(0, 40)) line += c < 128 ? char(c) : '?';
+            for (wchar_t c : method + L" " + path.substr(0, 40)) line += c < 128 ? char(c) : '?';
             note("persona: {} goes with the account player's own sign-in", line);
         }
     }
@@ -1959,17 +1981,17 @@ static void rewriteBody(void* data, uint32_t size) {
 }
 static int whHeadersDetour(void* request, wchar_t const* headers, uint32_t length, uint32_t modifiers) {
     using Fn = int (*)(void*, wchar_t const*, uint32_t, uint32_t);
-    if (headers && lentRequest(request)) {
-        auto own = withLentAuth(length == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, length));
-        note("persona: lent sign-in put into the added headers ({})", own.find(L"Authorization: MCToken") != std::wstring::npos ? "replaced" : "no authorization here");
+    if (auto token = headers ? lentRequest(request) : std::string{}; !token.empty()) {
+        auto own = withLentAuth(length == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, length), token);
+        if (own != std::wstring(headers, length == uint32_t(-1) ? wcslen(headers) : length)) note("persona: the request's sign-in is replaced");
         return reinterpret_cast<Fn>(gWhHeaders)(request, own.c_str(), uint32_t(-1), modifiers);
     }
     return reinterpret_cast<Fn>(gWhHeaders)(request, headers, length, modifiers);
 }
 static int whSendDetour(void* request, wchar_t const* headers, uint32_t headersLength, void* optional, uint32_t optionalLength, uint32_t total, uintptr_t context) {
     rewriteBody(optional, optionalLength);
-    if (headers && headersLength && lentRequest(request)) {
-        auto own = withLentAuth(headersLength == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, headersLength));
+    if (auto token = headers && headersLength ? lentRequest(request) : std::string{}; !token.empty()) {
+        auto own = withLentAuth(headersLength == uint32_t(-1) ? std::wstring(headers) : std::wstring(headers, headersLength), token);
         note("persona: lent sign-in in the sent headers ({})", own.find(L"Authorization: MCToken") != std::wstring::npos ? "replaced" : "no authorization here");
         return reinterpret_cast<int (*)(void*, wchar_t const*, uint32_t, void*, uint32_t, uint32_t, uintptr_t)>(gWhSend)(
             request, own.c_str(), uint32_t(-1), optional, optionalLength, total, context);
@@ -2931,6 +2953,7 @@ static std::string callers() { // research: the game's return addresses on this 
 }
 // research: PersonaRepository vtable +0xE8 (1.26.60 rva 25C3400): createPersonaOnUser, same arguments.
 static void* personaOnUserDetour(void* self, void* out, int type, void* look, std::string const* pfid, void* callback) {
+    if ((type & 0xFF) == 10 && pfid && !pfid->empty()) account::own::setDressingOwner(*pfid); // the Dressing Room's editing copies
     note("persona: createPersonaOnUser type {} PlayFab id '{}' from{}", type & 0xFF, pfid ? *pfid : "", callers());
     return reinterpret_cast<void* (*)(void*, void*, int, void*, std::string const*, void*)>(gPersonaOnUserOrig)(self, out, type, look, pfid, callback);
 }
