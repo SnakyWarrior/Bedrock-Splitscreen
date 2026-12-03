@@ -1565,6 +1565,10 @@ std::shared_ptr<SlotAccount> accountOfController(int controller) {
     auto            it = gSlotForController.find(controller);
     return it == gSlotForController.end() ? nullptr : it->second;
 }
+void signOutController(int controller) {
+    std::lock_guard lock(gSlotSubLock);
+    gSlotForController.erase(controller);
+}
 bool controllerSignedIn(int controller) {
     std::lock_guard lock(gSlotSubLock);
     return gSlotForController.contains(controller);
@@ -1614,6 +1618,8 @@ static std::string slotMinecraftSession(std::shared_ptr<SlotAccount> const& slot
     auto [status, body] = post(L"20CA2.playfabapi.com", L"/Client/LoginWithXbox",
                                fmt::format("{{\"CreateAccount\":true,\"TitleId\":\"20CA2\",\"XboxToken\":\"{}\"}}", xbox), true);
     auto ticket = jstr(body, "SessionTicket");
+    auto pfid   = jstr(body, "PlayFabId"); // the persona service knows accounts by it, in lower case
+    for (auto& ch : pfid) ch = char(std::tolower(static_cast<unsigned char>(ch)));
     if (status != 200 || ticket.empty()) return note("account: PlayFab sign-in of {} failed (HTTP {})", slot->gamertag, status), std::string{};
     std::string request;
     {
@@ -1631,7 +1637,7 @@ static std::string slotMinecraftSession(std::shared_ptr<SlotAccount> const& slot
     { // research: the account's Dressing Room appearance, to give its player its own skin
         std::wstring auth = L"Authorization: ";
         for (char ch : header) auth += wchar_t(static_cast<unsigned char>(ch));
-        auto [st, look] = post(L"persona-secondary.franchise.minecraft-services.net", L"/api/v1.0/appearance/active", "", true, auth, L"GET");
+        auto [st, look] = post(L"persona-secondary.franchise.minecraft-services.net", std::wstring(L"/api/v1.0/appearance/active?ids=") + std::wstring(pfid.begin(), pfid.end()), "", true, auth, L"GET");
         note("account: appearance of {}: HTTP {}, {} bytes: {}", slot->gamertag, st, look.size(), look.substr(0, 3000));
     }
     return header;
@@ -2532,7 +2538,10 @@ static bool tryGetSubIdDetour(void* game, int controllerId, SubClientId& out, bo
 }
 
 // "SnakyWarrior (2)": the game names local players after the gamertag without its number suffix.
-static std::string localName(ClientMap const& clients, int sub) {
+// `asLocal`: the saved local player of that sub, even while a signed-in account plays there.
+static std::string localName(ClientMap const& clients, int sub, bool asLocal = false) {
+    if (auto it = clients.find(SubClientId(sub)); !asLocal && it != clients.end() && it->second)
+        if (auto account = account::own::accountOfController(it->second->getControllerId())) return account->gamertag;
     if (sub == 0)
         if (auto it = clients.find(SubClientId::PrimaryClient); it != clients.end() && it->second && it->second->getLocalPlayer())
             return it->second->getLocalPlayer()->getRealName();
@@ -2566,9 +2575,7 @@ static Player* serverPlayer(SubClientId sub) {
 // Both are logged to see why a controller with a slot account does not get a player.
 static ll::memory::FuncPtr gUmNeedsOrig = nullptr, gUmSignInOrig = nullptr, gUm28Orig = nullptr, gUm130Orig = nullptr;
 // tryGetIdForNewSubClient (rva 876D80) needs +0x28(controller) true and +0x130(controller) false
-static std::atomic_int gAskedController = -1; // the controller the game last checked for a join
 static uint64_t um28Detour(void* self, uint64_t controller, uint64_t c, uint64_t d) {
-    gAskedController = int(controller);
     auto r = reinterpret_cast<uint64_t (*)(void*, uint64_t, uint64_t, uint64_t)>(gUm28Orig)(self, controller, c, d);
     // A controller signed in with its own account may always join again (after Save & Exit its player had left, and
     // the game only lets the one controller it last allowed join).
@@ -2633,9 +2640,16 @@ static std::string tokenShape(std::string const& t) { return fmt::format("{} cha
 // ClientInstance's "enter the world" (rva 659CA50 in 1.26.60: this, authType, RawGameServerToken&&), for player 1 and
 // for split-screen players alike.
 static ll::memory::FuncPtr gStartWorldOrig = nullptr;
+// The gamertag each split-screen player (sub id) entered the world with, when it plays as its own account.
+static std::mutex                 gSubNameLock;
+static std::map<int, std::string> gSubName;
 static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType authType, RawGameServerToken* token) {
     note("login: player {} enters with auth type {} and token {}", self ? int(self->getClientSubId()) + 1 : 0, int(authType),
          token ? tokenShape(token->mValue) : std::string("none"));
+    if (self) {
+        std::lock_guard lock(gSubNameLock);
+        gSubName.erase(int(self->getClientSubId())); // a local player unless its account is found below
+    }
     if (token) { // research: the token's claims (its middle, base64url JSON), without the signature
         auto claims = [](std::string const& t) {
             auto        a1 = t.find('.'), a2 = a1 == std::string::npos ? a1 : t.find('.', a1 + 1);
@@ -2675,6 +2689,8 @@ static void startWorldDetour(ClientInstance* self, PlayerAuthenticationType auth
                     }
                     token->mValue = own;
                     nameLocalPlayer(self->getControllerId(), slot->gamertag, 0);
+                    std::lock_guard lock(gSubNameLock);
+                    gSubName[int(self->getClientSubId())] = slot->gamertag;
                 }
             }
         }
@@ -2710,10 +2726,8 @@ static ll::memory::FuncPtr gLocalNameOrig = nullptr;
 static void* localNameDetour(void* out, void* name, uint64_t sub, uint64_t d) {
     auto r = reinterpret_cast<void* (*)(void*, void*, uint64_t, uint64_t)>(gLocalNameOrig)(out, name, sub, d);
     if (uint8_t(sub) >= 1 && uint8_t(sub) <= 3) {
-        if (auto slot = account::own::accountOfController(gAskedController)) {
-            note("account: player {} is shown as {} instead of {}", int(uint8_t(sub)) + 1, slot->gamertag, *static_cast<std::string*>(out));
-            *static_cast<std::string*>(out) = slot->gamertag;
-        }
+        std::lock_guard lock(gSubNameLock);
+        if (auto it = gSubName.find(int(uint8_t(sub))); it != gSubName.end()) *static_cast<std::string*>(out) = it->second;
     }
     return r;
 }
@@ -3144,11 +3158,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
     auto  clients = game.getClientInstanceMap();
     if (!clients.contains(owner) || !clients.at(owner)) return;
     int controller = clients.at(owner)->getControllerId();
-    if (fresh && account::own::controllerSignedIn(controller)) { // it came back as its own account: nothing to choose
-        note("picker: controller {} is signed in: player {} plays as its account", controller, int(owner) + 1);
-        if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
-        return;
-    }
+    bool const signedIn = account::own::controllerSignedIn(controller); // this player is its controller's account
 
     std::set<int> withPad;
     if (auto handler = controllerHandler()) {
@@ -3169,7 +3179,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
         if (sub != owner && other && !withPad.contains(other->getControllerId()))
             choices.push_back({Kind::TakeOver, other->getControllerId(), sub});
     for (int sub = 1; sub <= 3; ++sub)
-        if (!clients.contains(SubClientId(sub))) choices.push_back({Kind::Offline, sub, SubClientId(sub)});
+        if (!clients.contains(SubClientId(sub)) || (signedIn && SubClientId(sub) == owner)) choices.push_back({Kind::Offline, sub, SubClientId(sub)});
     std::stable_sort(choices.begin(), choices.end(), [](Choice const& a, Choice const& b) { return a.sub < b.sub; });
     std::vector<std::string> buttons;
     std::vector<std::string> pictures;
@@ -3177,7 +3187,7 @@ static void offerPicker(SubClientId owner, bool fresh) {
     for (int i = 0; i < int(choices.size()); ++i) {
         auto& c       = choices[i];
         bool  hasPad = c.kind == Kind::Keep && !fresh; // only this controller's own player has one in this list
-        buttons.push_back(localName(clients, int(c.sub)));
+        buttons.push_back(localName(clients, int(c.sub), c.kind == Kind::Offline));
         pictures.push_back(hasPad ? badge(int(c.sub)) : kNameTag);
         toChoice.push_back(i);
         // the stand-in of a new controller is not really playing yet
@@ -3227,6 +3237,11 @@ static void offerPicker(SubClientId owner, bool fresh) {
         if (!client || pick == keep || pick < 0 || pick >= int(choices.size())) return; // closed, or kept
         auto& game   = client->getMinecraftGame();
         auto& choice = choices[pick];
+        if (signedIn && choice.kind != Kind::LoginXbox) {
+            account::own::signOutController(controller);
+            note("picker: controller {} signs out of its account", controller);
+            if (choice.kind == Kind::Offline && choice.value == int(owner)) return rejoinAs(owner, controller, int(owner));
+        }
         switch (choice.kind) {
         case Kind::TakeOver:
             moveController(game, controller, choice.value);
