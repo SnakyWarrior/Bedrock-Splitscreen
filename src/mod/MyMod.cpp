@@ -3282,7 +3282,8 @@ static void showMenu(
     for (size_t i = 0; i < buttons.size(); ++i)
         if (i < pictures.size() && !pictures[i].empty()) form.appendButton(buttons[i], pictures[i], "path");
         else form.appendButton(buttons[i]);
-    form.sendTo(*player, [done, sub = int(who)](Player&, int pick, ll::form::FormCancelReason) {
+    form.sendTo(*player, [done, sub = int(who)](Player&, int pick, ll::form::FormCancelReason reason) {
+        if (pick < 0) note("menu for player {} closed without a choice (reason {})", sub + 1, reason ? int(*reason) : -1);
         ll::thread::ClientThreadExecutor::getDefault().execute([done, pick, sub] {
             gMenus.erase(sub);
             done(pick);
@@ -3425,8 +3426,9 @@ static void openSettings(int who) {
         // a square button at the end of the row: remove players 2-4, or take player 1's controller if they have one
         bool square = sub != 0 || firstPad;
         // an account is its own person: nobody takes its place and it takes nobody's (its sign-in stays with its
-        // controller, so swapping controllers would hand the account to someone else)
-        bool apart = sub != who && (accountOf(sub) || accountOf(who));
+        // controller, so swapping controllers would hand the account to someone else). An account may still take a
+        // player left without a controller: its controller goes there and the account leaves.
+        bool apart = sub != who && (accountOf(sub) || (accountOf(who) && withPad.contains(controller)));
         items.push_back({apart ? Act::Nothing : Act::Swap, sub});
         buttons.push_back(fmt::format("{}{}", square ? kRoomForSquare : "", name));
         pictures.push_back(withPad.contains(controller) ? badge(sub) : accountOf(sub) ? kXbox : kNameTag);
@@ -3503,7 +3505,10 @@ static void openSettings(int who) {
             if (!iHavePad) return note("settings: player {} has no controller to take player {} with", who + 1, item.sub + 1);
             moveController(game, myPad, it->second->getControllerId());
             // nothing comes back to this player (the other one had no controller): it leaves instead of waiting
-            if (!theyHavePad && who != 0 && mine != clients.end() && mine->second) mine->second->requestLeaveGameAsync();
+            if (!theyHavePad && who != 0 && mine != clients.end() && mine->second) {
+                account::own::signOutController(myPad); // an account player gave its controller away: it leaves
+                mine->second->requestLeaveGameAsync();
+            }
             return;
         }
         case Act::Kick:
