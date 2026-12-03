@@ -73,6 +73,7 @@
 #include "mc/network/LoopbackPacketSender.h"
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/server/ServerPlayer.h"
+#include "mod/Overlay.h"
 #include "mc/network/MinecraftPackets.h"
 #include "mc/network/packet/TextPacket.h"
 #include "mc/world/level/GameType.h"
@@ -120,6 +121,11 @@ static void writeLine(std::string const& line) {
 template <class... Args>
 static void note(fmt::format_string<Args...> f, Args&&... args) {
     writeLine(fmt::format(f, std::forward<Args>(args)...));
+}
+void noteText(std::string const& text) { writeLine(text); } // for the other source files
+void hookAddress(void* target, void* detour, void** original) {
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(target), reinterpret_cast<ll::memory::FuncPtr>(detour),
+                     reinterpret_cast<ll::memory::FuncPtr*>(original), ll::memory::HookPriority::Normal);
 }
 
 static uintptr_t gameBase() { return reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)); }
@@ -397,6 +403,10 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (!client) return note("trigger {}: no client instance", cmd);
     auto& game = client->getMinecraftGame();
     if (cmd == "pads") dumpPlayers(game); // the same as F9
+    if (cmd == "overlay") { // research: the mod's own menu, item `arg` selected (-1 hides it)
+        if (arg < 0) overlay::hide();
+        else overlay::show("Who is playing?", {"SnakyWarrior", "PazThuFUP", "Player 3", "New player"}, arg);
+    }
     if (cmd == "menutest") testMainMenu(arg); // research: 0 own screens, 1 shared layer, 2 shared layer flushed
     if (cmd == "popmain") { // research: closes the top screen of the shared layer
         auto stack = client->getMainSceneStack().get().get();
@@ -969,7 +979,10 @@ static void pollTrigger() {
     f9WasDown = f9;
     static bool f10WasDown = false; // research: F10 shows a test menu on the screen layer shared by every player
     bool        f10        = (GetAsyncKeyState(VK_F10) & 0x8000) && pid == GetCurrentProcessId();
-    if (f10 && !f10WasDown && client && gInWorld) testMainMenu(1);
+    if (f10 && !f10WasDown) { // research: the mod's own menu over the whole window
+        if (overlay::visible()) overlay::hide();
+        else overlay::show("Who is playing?", {"SnakyWarrior", "PazThuFUP", "Player 3", "New player"}, 1);
+    }
     f10WasDown = f10;
     if (++tick % 20 == 0 && client) checkControllers(client->getMinecraftGame()); // once a second
     auto path = MyMod::getInstance().getSelf().getModDir() / "trigger.txt";
@@ -4069,6 +4082,7 @@ bool MyMod::load() {
 
 bool MyMod::enable() {
     note("SplitScreenMod enabling");
+    overlay::install(); // the game's Direct3D is up by now (at load a device could not be made yet)
     if (!gLlClient || !ll::service::getClientInstance() || gLlClient->load() != ll::service::getClientInstance().as_ptr()) {
         note("LeviLamina client pointer not found: leaving a world with several players may crash");
         gLlClient = nullptr;
