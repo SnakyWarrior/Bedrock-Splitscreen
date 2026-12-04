@@ -443,8 +443,14 @@ static int declarePassesDetour(void* view, void* context, void* declare, int n) 
 }
 // how often each GameRenderer draws a frame, logged every 5 seconds (a frozen player's renderer stops, or not)
 static std::map<void*, int> gRenderCalls;
+static std::atomic<int> gVvSwap{0}; // experiment: "vvswap 1" swaps the first two player views every other frame
 LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameRenderer, &GameRenderer::renderCurrentFrame, void, float a) {
+    static unsigned frame = 0;
+    auto& views = *this->mPlayerViews;
+    bool  swap  = gVvSwap && views.size() >= 2 && (++frame & 1);
+    if (swap) std::swap(views[0], views[1]);
     origin(a);
+    if (swap) std::swap(views[0], views[1]);
     static auto last = std::chrono::steady_clock::now();
     gRenderCalls[this]++;
     if (auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(5)) {
@@ -511,6 +517,7 @@ static void runTrigger(std::string const& cmd, int arg) {
             }
         return note("trigger slot: no split-screen player on controller {}", arg);
     }
+    if (cmd == "vvswap") note("vvswap: {}", gVvSwap = arg);
     if (cmd == "vv" || cmd == "vvc") { // experiment, see splitActiveDetour
         auto& sites = cmd == "vv" ? gVvSites : gVvCountSites;
         if (arg) sites.insert(uintptr_t(arg));
