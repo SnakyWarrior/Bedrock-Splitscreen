@@ -446,11 +446,27 @@ static std::map<void*, int> gRenderCalls;
 static std::atomic<int> gVvSwap{0}; // experiment: "vvswap 1" swaps the first two player views every other frame
 LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameRenderer, &GameRenderer::renderCurrentFrame, void, float a) {
     static unsigned frame = 0;
+    static bool     f6Was = false; // experiment: F6 in the game turns the primary-client swap on and off
+    bool            f6    = GetAsyncKeyState(VK_F6) & 0x8000;
+    if (f6 && !f6Was) note("vvswap: {} (F6)", gVvSwap = gVvSwap ? 0 : 2);
+    f6Was = f6;
     auto& views = *this->mPlayerViews;
     bool  swap  = gVvSwap && views.size() >= 2 && (++frame & 1);
-    if (swap) std::swap(views[0], views[1]);
+    if (gVvSwap == 2) swap = false;
+    // "vvswap 2": every other frame the renderer's own client and primary client point at player 2 instead
+    IClientInstance** ptrs[2] = {reinterpret_cast<IClientInstance**>(reinterpret_cast<char*>(&this->mClient) + 16),
+                                 reinterpret_cast<IClientInstance**>(reinterpret_cast<char*>(&this->mPrimaryClient) + 16)};
+    IClientInstance*  saved[2] = {*ptrs[0], *ptrs[1]};
+    bool              moved    = false;
+    if (gVvSwap == 2 && (frame & 1)) {
+        if (auto client = ll::service::getClientInstance())
+            for (auto& [sub, other] : client->getMinecraftGame().getClientInstanceMap())
+                if (int(sub) == 1 && other) *ptrs[0] = *ptrs[1] = &*other, moved = true;
+    }
+    if (gVvSwap == 1 && swap) std::swap(views[0], views[1]);
     origin(a);
-    if (swap) std::swap(views[0], views[1]);
+    if (gVvSwap == 1 && swap) std::swap(views[0], views[1]);
+    if (moved) *ptrs[0] = saved[0], *ptrs[1] = saved[1];
     static auto last = std::chrono::steady_clock::now();
     gRenderCalls[this]++;
     if (auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(5)) {
