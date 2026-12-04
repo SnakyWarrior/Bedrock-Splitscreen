@@ -11,6 +11,7 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -104,6 +105,7 @@ bool takeBuffers(IDXGISwapChain3* chain) {
 }
 
 void loadFonts();
+void watchViewports(ID3D12GraphicsCommandList* list); // research, below
 bool init(IDXGISwapChain3* chain) {
     auto queue = gQueue.load();
     if (!queue) return false; // no queue seen yet: try again next frame
@@ -122,6 +124,7 @@ bool init(IDXGISwapChain3* chain) {
         if (FAILED(gDevice->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&f.allocator)))) return false;
     if (FAILED(gDevice->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, gFrames[0].allocator, nullptr, IID_PPV_ARGS(&gList))))
         return false;
+    watchViewports(gList);
     gList->Close();
     if (FAILED(gDevice->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gFence)))) return false;
     gFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -478,9 +481,47 @@ void savePng(std::wstring const& path, uint8_t* pixels, UINT width, UINT height,
     note(fmt::format("overlay: screenshot {} ({}x{}){}", std::string(path.begin(), path.end()), width, height, ok ? "" : " FAILED"));
 }
 
+// Research (Vibrant Visuals in split screen): the viewports the game's command lists set, counted per 5 seconds
+std::mutex                                  gVpLock;
+std::map<std::array<int, 4>, int>          gViewports;
+using SetViewports = void(STDMETHODCALLTYPE*)(ID3D12GraphicsCommandList*, UINT, D3D12_VIEWPORT const*);
+SetViewports gSetViewports = nullptr;
+void STDMETHODCALLTYPE setViewportsDetour(ID3D12GraphicsCommandList* list, UINT n, D3D12_VIEWPORT const* vp) {
+    if (n && vp) {
+        std::lock_guard lock(gVpLock);
+        gViewports[{int(vp->TopLeftX), int(vp->TopLeftY), int(vp->Width), int(vp->Height)}]++;
+    }
+    gSetViewports(list, n, vp);
+}
+void watchViewports(ID3D12GraphicsCommandList* list) {
+    auto slot = &(*reinterpret_cast<void***>(list))[21]; // RSSetViewports
+    if (*slot == reinterpret_cast<void*>(&setViewportsDetour)) return;
+    gSetViewports = reinterpret_cast<SetViewports>(*slot);
+    DWORD old;
+    VirtualProtect(slot, sizeof(void*), PAGE_EXECUTE_READWRITE, &old);
+    *slot = reinterpret_cast<void*>(&setViewportsDetour);
+    VirtualProtect(slot, sizeof(void*), old, &old);
+    note("overlay: watching viewports");
+}
+void reportViewports() {
+    static auto last = std::chrono::steady_clock::now();
+    if (!gSetViewports || std::chrono::steady_clock::now() - last < std::chrono::seconds(5)) return;
+    last = std::chrono::steady_clock::now();
+    std::lock_guard lock(gVpLock);
+    std::vector<std::pair<int, std::array<int, 4>>> top;
+    for (auto& [v, c] : gViewports) top.push_back({c, v});
+    std::sort(top.rbegin(), top.rend());
+    std::string line;
+    for (size_t i = 0; i < top.size() && i < 14; ++i)
+        line += fmt::format(" {}x{}@{},{}:{}", top[i].second[2], top[i].second[3], top[i].second[0], top[i].second[1], top[i].first);
+    note("vv: viewports in 5 s:" + line);
+    gViewports.clear();
+}
+
 void render(IDXGISwapChain* chain0) {
     static std::atomic<int> calls{0};
     if (int n = ++calls; n == 1 || n == 600) note(fmt::format("overlay: present {} (queue {})", n, (void*)gQueue.load()));
+    reportViewports();
     {
         std::lock_guard lock(gLock);
         if ((gOpen.empty() && gShotPath.empty()) || gFailed) return;
