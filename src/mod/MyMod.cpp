@@ -91,6 +91,7 @@
 #include "ll/api/service/Bedrock.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/deps/application/AppPlatform.h"
+#include "mc/client/renderer/game/GameRenderer.h"
 
 namespace my_mod {
 
@@ -406,6 +407,58 @@ static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
 static std::map<int, std::chrono::steady_clock::time_point> gJoiningPad; // XInput pad -> when its player was picked (client thread)
 static void joinFresh(IMinecraftGame& game, int controller, int sub);
+// Experiment (Vibrant Visuals in split screen): which callers of ClientInstance::isSplitScreenActive and the split
+// screen counts matter. Every new caller is logged; "vv 0x<rva>" makes that caller see "not split" (vv 0 clears),
+// "vvc 0x<rva>" makes it see one screen. 206A115 is the settings lock, on by default.
+static std::set<uintptr_t> gVvSites{0x206A115};
+static std::set<uintptr_t> gVvCountSites;
+static bool splitActiveDetour(void* self) {
+    auto orig = reinterpret_cast<bool (*)(void*)>(gCfg["isSplitScreenActive"].origin)(self);
+    auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
+    static std::mutex m;
+    std::lock_guard   lock(m);
+    static std::set<std::pair<uintptr_t, bool>> seen;
+    if (seen.insert({rva, orig}).second) note("vv: isSplitScreenActive called from {:X}: game said {}", rva, orig);
+    return gVvSites.contains(rva) ? false : orig;
+}
+template <int Which>
+static int splitCountDetour(void* self) {
+    static constexpr char const* names[] = {"client getSplitScreenCount", "game getSplitScreenCount"};
+    int  orig = reinterpret_cast<int (*)(void*)>(gCfg[names[Which]].origin)(self);
+    if (Which == 1) orig = uint8_t(orig); // IMinecraftGame's returns one byte
+    auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
+    static std::mutex m;
+    std::lock_guard   lock(m);
+    static std::set<std::pair<uintptr_t, int>> seen;
+    if (seen.insert({rva, orig}).second) note("vv: {} called from {:X}: game said {}", names[Which], rva, orig);
+    return gVvCountSites.contains(rva) ? 1 : orig;
+}
+// which player views declare their render passes, and with which number (PlayerRenderView::_declarePasses, rva 6BFBBF0)
+static ll::memory::FuncPtr gDeclareOrig;
+static std::map<std::pair<void*, int>, int> gDeclared;
+static std::mutex gDeclaredLock;
+static int declarePassesDetour(void* view, void* context, void* declare, int n) {
+    { std::lock_guard lock(gDeclaredLock); gDeclared[{view, n}]++; }
+    return reinterpret_cast<int (*)(void*, void*, void*, int)>(gDeclareOrig)(view, context, declare, n);
+}
+// how often each GameRenderer draws a frame, logged every 5 seconds (a frozen player's renderer stops, or not)
+static std::map<void*, int> gRenderCalls;
+LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameRenderer, &GameRenderer::renderCurrentFrame, void, float a) {
+    origin(a);
+    static auto last = std::chrono::steady_clock::now();
+    gRenderCalls[this]++;
+    if (auto now = std::chrono::steady_clock::now(); now - last > std::chrono::seconds(5)) {
+        last = now;
+        std::string line;
+        for (auto& [r, n] : gRenderCalls) line += fmt::format(" {}:{}", r, n);
+        std::lock_guard lock(gDeclaredLock);
+        for (auto& [k, c] : gDeclared) line += fmt::format(" | view {} #{}: {}", k.first, k.second, c);
+        note("vv: frames per renderer in 5 s:{}", line);
+        gRenderCalls.clear();
+        gDeclared.clear();
+    }
+}
+
 static void runTrigger(std::string const& cmd, int arg) {
     auto client = ll::service::getClientInstance();
     if (!client) return note("trigger {}: no client instance", cmd);
@@ -457,6 +510,12 @@ static void runTrigger(std::string const& cmd, int arg) {
                 return signInController(sub, arg, saved);
             }
         return note("trigger slot: no split-screen player on controller {}", arg);
+    }
+    if (cmd == "vv" || cmd == "vvc") { // experiment, see splitActiveDetour
+        auto& sites = cmd == "vv" ? gVvSites : gVvCountSites;
+        if (arg) sites.insert(uintptr_t(arg));
+        else sites.clear();
+        note("{}: {} caller(s) forced", cmd, sites.size());
     }
     if (cmd == "join") {
         note("adding player on controller {}", arg);
@@ -1008,7 +1067,7 @@ static void pollTrigger() {
                 std::string        cmd;
                 int                arg = 0;
                 if (words >> cmd) {
-                    words >> arg;
+                    if (std::string word; words >> word) try { arg = std::stoi(word, nullptr, 0); } catch (...) {} // 0x... for hex
                     cmds.emplace_back(cmd, arg);
                 }
             }
@@ -4496,6 +4555,37 @@ bool MyMod::enable() {
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
     hookSlot(&game, &IMinecraftGame::update, fn(&gameUpdateDetour), "update");
+    { // experiment: where the renderer's functions are in the game (our import stubs jump there)
+        auto real = [](void* p) {
+            auto c = static_cast<uint8_t const*>(p);
+            for (int i = 0; i < 4 && c; ++i) {
+                if (c[0] == 0xFF && c[1] == 0x25) c = *reinterpret_cast<uint8_t const* const*>(c + 6 + *reinterpret_cast<int32_t const*>(c + 2));
+                else if (c[0] == 0xE9) c = c + 5 + *reinterpret_cast<int32_t const*>(c + 1);
+                else if (c[0] == 0x48 && c[1] == 0xFF && c[2] == 0x25) c = *reinterpret_cast<uint8_t const* const*>(c + 7 + *reinterpret_cast<int32_t const*>(c + 3));
+                else break;
+            }
+            return reinterpret_cast<uintptr_t>(c) - gameBase();
+        };
+        auto a = ll::memory::resolveIdentifier<void (GameRenderer::*)(float)>(&GameRenderer::renderCurrentFrame);
+        auto b = ll::memory::resolveIdentifier<void (GameRenderer::*)(mce::RenderContext&, bool)>(&GameRenderer::createRenderGraph);
+        note("vv: renderCurrentFrame at rva {:X} (stub {:02X}), createRenderGraph at rva {:X}", real(a),
+             fmt::join(static_cast<uint8_t const*>(static_cast<void*>(a)), static_cast<uint8_t const*>(static_cast<void*>(a)) + 12, " "), real(b));
+    }
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6BFBBF0), reinterpret_cast<ll::memory::FuncPtr>(&declarePassesDetour),
+                     &gDeclareOrig, ll::memory::HookPriority::Normal);
+    { // experiment: inline hooks, the game also calls these directly, past the vtable
+        auto inlineHook = [](ll::memory::FuncPtr* slot, ll::memory::FuncPtr detour, char const* name) {
+            if (!slot) return;
+            ll::memory::hook(*slot, detour, &gCfg[name].origin, ll::memory::HookPriority::Normal);
+            note("Hooked {} inline at rva {:X}", name, reinterpret_cast<uintptr_t>(*slot) - gameBase());
+        };
+        auto client = ll::service::getClientInstance();
+        if (client) {
+            inlineHook(findSlot(client.as_ptr(), &IClientInstance::isSplitScreenActive, "isSplitScreenActive"), fn(&splitActiveDetour), "isSplitScreenActive");
+            inlineHook(findSlot(client.as_ptr(), &IClientInstance::getSplitScreenCount, "getSplitScreenCount"), fn(&splitCountDetour<0>), "client getSplitScreenCount");
+        }
+        inlineHook(findSlot(&game, &IMinecraftGame::getSplitScreenCount, "getSplitScreenCount"), fn(&splitCountDetour<1>), "game getSplitScreenCount");
+    }
     ll::thread::ClientThreadExecutor::getDefault().execute(pollTrigger);
     note("SplitScreenMod enabled ({} hooks)", gHooks.size());
     return true;
