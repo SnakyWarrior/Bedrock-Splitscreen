@@ -441,6 +441,22 @@ static int declarePassesDetour(void* view, void* context, void* declare, int n) 
     { std::lock_guard lock(gDeclaredLock); gDeclared[{view, n}]++; }
     return reinterpret_cast<int (*)(void*, void*, void*, int)>(gDeclareOrig)(view, context, declare, n);
 }
+// VV research: how often VibrantVisualsFrameRenderer::frameImpl (rva 55F0C90) and BgfxFrameBuilder::endFrame (rva 66226B0) run, from where
+using Args8 = uintptr_t;
+static ll::memory::FuncPtr gFrameImplOrig, gEndFrameOrig;
+static std::map<std::string, int> gVvCalls;
+static void vvCount(char const* what, void* ret, Args8 a, Args8 b, Args8 c) {
+    std::lock_guard lock(gDeclaredLock);
+    gVvCalls[fmt::format("{} from {:X} this {:X} a2 {:X} a3 {:X}", what, uintptr_t(ret) - gameBase(), a, b, c)]++;
+}
+static void frameImplDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    vvCount("frameImpl", _ReturnAddress(), a, b, c);
+    reinterpret_cast<void (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gFrameImplOrig)(a, b, c, d, e, f, g, h);
+}
+static void endFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
+    vvCount("endFrame", _ReturnAddress(), a, 0, 0);
+    reinterpret_cast<void (*)(Args8, Args8, Args8, Args8)>(gEndFrameOrig)(a, b, c, d);
+}
 // how often each GameRenderer draws a frame, logged every 5 seconds (a frozen player's renderer stops, or not)
 static std::map<void*, int> gRenderCalls;
 static std::atomic<int> gVvSwap{0}; // experiment: "vvswap 1" swaps the first two player views every other frame
@@ -475,6 +491,8 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameR
         for (auto& [r, n] : gRenderCalls) line += fmt::format(" {}:{}", r, n);
         std::lock_guard lock(gDeclaredLock);
         for (auto& [k, c] : gDeclared) line += fmt::format(" | view {} #{}: {}", k.first, k.second, c);
+        for (auto& [k, c] : gVvCalls) line += fmt::format(" | {}: {}", k, c);
+        gVvCalls.clear();
         note("vv: frames per renderer in 5 s:{}", line);
         gRenderCalls.clear();
         gDeclared.clear();
@@ -4596,6 +4614,10 @@ bool MyMod::enable() {
     }
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6BFBBF0), reinterpret_cast<ll::memory::FuncPtr>(&declarePassesDetour),
                      &gDeclareOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x55F0C90), reinterpret_cast<ll::memory::FuncPtr>(&frameImplDetour),
+                     &gFrameImplOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x66226B0), reinterpret_cast<ll::memory::FuncPtr>(&endFrameDetour),
+                     &gEndFrameOrig, ll::memory::HookPriority::Normal);
     { // experiment: inline hooks, the game also calls these directly, past the vtable
         auto inlineHook = [](ll::memory::FuncPtr* slot, ll::memory::FuncPtr detour, char const* name) {
             if (!slot) return;
