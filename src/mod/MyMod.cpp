@@ -92,6 +92,8 @@
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/deps/application/AppPlatform.h"
 #include "mc/client/renderer/game/GameRenderer.h"
+#include "mc/client/renderer/game/LevelRenderer.h"
+#include "mc/client/renderer/game/LevelRendererCamera.h"
 
 namespace my_mod {
 
@@ -453,9 +455,76 @@ static void frameImplDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f
     vvCount("frameImpl", _ReturnAddress(), a, b, c);
     reinterpret_cast<void (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gFrameImplOrig)(a, b, c, d, e, f, g, h);
 }
+// drawScene (rva BB95720): 4th argument points at a gsl::span<PassCamera const>, logged as both words since the order is unsure
+static ll::memory::FuncPtr gDrawSceneOrig;
+static void drawSceneDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    auto span = reinterpret_cast<uintptr_t const*>(d);
+    {
+        std::lock_guard lock(gDeclaredLock);
+        gVvCalls[fmt::format("drawScene from {:X} span {:X} {:X}", uintptr_t(_ReturnAddress()) - gameBase(), span[0] < 0x10000 ? span[0] : 0xFFFF,
+                             span[1] < 0x10000 ? span[1] : 0xFFFF)]++;
+    }
+    reinterpret_cast<void (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gDrawSceneOrig)(a, b, c, d, e, f, g, h);
+}
+static std::atomic<int>      gVvSkip{0};
+static std::atomic<unsigned> gVvFrame{0};
+// BB44450 gets frameImpl's per-frame view list (3rd/2nd arg = &vector of 0x618-byte views); frameImpl renders the first
+// view whose +0x614 is 0 (loop at 55F1AF9). "vvskip 3" marks view 0 on odd frames so the second view is picked.
+static ll::memory::FuncPtr gViewsOrig;
+static uintptr_t viewsDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    auto r = reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gViewsOrig)(a, b, c, d, e, f, g, h);
+    auto vec = reinterpret_cast<char**>(b);
+    if (vec && vec[0] && vec[1] >= vec[0]) {
+        size_t      n = size_t(vec[1] - vec[0]) / 0x618;
+        std::string flags;
+        for (size_t i = 0; i < n && i < 8; ++i) flags += fmt::format(" {}", *reinterpret_cast<int*>(vec[0] + i * 0x618 + 0x614));
+        if (gVvSkip == 3 && n >= 2 && (gVvFrame & 1)) *reinterpret_cast<int*>(vec[0] + 0x614) = 1;
+        std::lock_guard lock(gDeclaredLock);
+        gVvCalls[fmt::format("views {}:{}", n, flags)]++;
+    }
+    return r;
+}
+// 66341B0: endFrame builds one 0x618 view per camera the game handed over; 2nd argument is the camera's id byte
+static ll::memory::FuncPtr gBuildViewOrig;
+// it has ~20 arguments (16 on the stack): all of them are passed on, or the stack ones arrive as garbage
+static uintptr_t buildViewDetour(Args8 a0, Args8 a1, Args8 a2, Args8 a3, Args8 a4, Args8 a5, Args8 a6, Args8 a7, Args8 a8, Args8 a9, Args8 a10, Args8 a11, Args8 a12, Args8 a13, Args8 a14, Args8 a15, Args8 a16, Args8 a17, Args8 a18, Args8 a19, Args8 a20, Args8 a21, Args8 a22, Args8 a23) {
+    { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("buildView id {} from {:X}", int(uint8_t(a1)), uintptr_t(_ReturnAddress()) - gameBase())]++; }
+    return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gBuildViewOrig)(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23);
+}
+static std::atomic<int> gVvFirst{0};
 static void endFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
+    // experiment "vvfirst 1": put player 2's camera first, to test if VV's shadows/lighting follow the first camera
+    if (auto ctx = reinterpret_cast<uintptr_t const*>(b); ctx && gVvFirst && ctx[0x40 / 8] - ctx[0x38 / 8] == 2 * 0x208)
+        std::swap_ranges(reinterpret_cast<char*>(ctx[0x38 / 8]), reinterpret_cast<char*>(ctx[0x38 / 8]) + 0x208, reinterpret_cast<char*>(ctx[0x38 / 8]) + 0x208);
+    if (auto ctx = reinterpret_cast<uintptr_t const*>(b)) {
+        std::lock_guard lock(gDeclaredLock);
+        // endFrame loops over two camera lists (stride 0x208, id byte first): +0x38..+0x40 then the VV one +0x50..+0x58
+        for (int off : {0x38, 0x50}) {
+            auto beg = ctx[off / 8], end = ctx[off / 8 + 1];
+            std::string ids;
+            if (end < beg || (end - beg) % 0x208 || end - beg > 16 * 0x208) ids = "bad";
+            else for (auto c = beg; c < end; c += 0x208) ids += fmt::format(" {}", *reinterpret_cast<uint8_t const*>(c));
+            gVvCalls[fmt::format("cams+{:X}:{}", off, ids)]++;
+        }
+    }
     vvCount("endFrame", _ReturnAddress(), a, 0, 0);
     reinterpret_cast<void (*)(Args8, Args8, Args8, Args8)>(gEndFrameOrig)(a, b, c, d);
+}
+// VV research: which level renderers / cameras the game draws each frame, per client
+// experiment "vvskip": 1 skips the first-seen client's LevelRendererCamera::render on odd frames, 2 its renderLevel
+static void*                 gFirstLevel  = nullptr;
+static void*                 gFirstCamera = nullptr;
+LL_AUTO_TYPE_INSTANCE_HOOK(VvLevelHook, ll::memory::HookPriority::Normal, LevelRenderer, &LevelRenderer::renderLevel, void, ScreenContext& sc, FrameRenderObject const& ro) {
+    { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("renderLevel {}", (void*)this)]++; }
+    if (!gFirstLevel) gFirstLevel = this;
+    if (gVvSkip == 2 && this == gFirstLevel && (gVvFrame & 1)) return;
+    origin(sc, ro);
+}
+LL_AUTO_TYPE_INSTANCE_HOOK(VvCameraHook, ll::memory::HookPriority::Normal, LevelRendererCamera, &LevelRendererCamera::$render, void, BaseActorRenderContext& c, ViewRenderObject const& ro, IClientInstance& ci) {
+    { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("camera.render {} type {} client {}", (void*)this, int(this->getCameraType()), (void*)&ci)]++; }
+    if (!gFirstCamera) gFirstCamera = this;
+    if (gVvSkip == 1 && this == gFirstCamera && (gVvFrame & 1)) return;
+    origin(c, ro, ci);
 }
 // how often each GameRenderer draws a frame, logged every 5 seconds (a frozen player's renderer stops, or not)
 static std::map<void*, int> gRenderCalls;
@@ -463,6 +532,7 @@ static std::atomic<int> gVvSwap{0}; // experiment: "vvswap 1" swaps the first tw
 LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameRenderer, &GameRenderer::renderCurrentFrame, void, float a) {
     static unsigned frame = 0;
     static bool     f6Was = false; // experiment: F6 in the game turns the primary-client swap on and off
+    ++gVvFrame;
     bool            f6    = GetAsyncKeyState(VK_F6) & 0x8000;
     if (f6 && !f6Was) note("vvswap: {} (F6)", gVvSwap = gVvSwap ? 0 : 2);
     f6Was = f6;
@@ -551,7 +621,22 @@ static void runTrigger(std::string const& cmd, int arg) {
             }
         return note("trigger slot: no split-screen player on controller {}", arg);
     }
+    if (cmd == "vvfirst") note("vvfirst: {}", gVvFirst = arg);
+    if (cmd == "vvskip") note("vvskip: {}", gVvSkip = arg);
     if (cmd == "vvswap") note("vvswap: {}", gVvSwap = arg);
+    if (cmd == "vvall") { // experiment: the per-client camera callback (944000) skips non-primary clients when deferred (VV) is on, jne at 9441BA: 1 = add them all
+        auto at = reinterpret_cast<uint8_t*>(gameBase() + 0x9441BA);
+        static uint8_t const orig[6] = {0x0F, 0x85, 0xD5, 0x19, 0x00, 0x00}, nops[6] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
+        if (std::memcmp(at, orig, 6) && std::memcmp(at, nops, 6)) note("vvall: unexpected bytes, not patched");
+        else {
+            DWORD old;
+            VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old);
+            std::memcpy(at, arg ? nops : orig, 6);
+            VirtualProtect(at, 6, old, &old);
+            FlushInstructionCache(GetCurrentProcess(), at, 6);
+            note("vvall: {}", arg);
+        }
+    }
     if (cmd == "vv" || cmd == "vvc") { // experiment, see splitActiveDetour
         auto& sites = cmd == "vv" ? gVvSites : gVvCountSites;
         if (arg) sites.insert(uintptr_t(arg));
@@ -4616,6 +4701,12 @@ bool MyMod::enable() {
                      &gDeclareOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x55F0C90), reinterpret_cast<ll::memory::FuncPtr>(&frameImplDetour),
                      &gFrameImplOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBB95720), reinterpret_cast<ll::memory::FuncPtr>(&drawSceneDetour),
+                     &gDrawSceneOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBB44450), reinterpret_cast<ll::memory::FuncPtr>(&viewsDetour),
+                     &gViewsOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x66341B0), reinterpret_cast<ll::memory::FuncPtr>(&buildViewDetour),
+                     &gBuildViewOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x66226B0), reinterpret_cast<ll::memory::FuncPtr>(&endFrameDetour),
                      &gEndFrameOrig, ll::memory::HookPriority::Normal);
     { // experiment: inline hooks, the game also calls these directly, past the vtable
