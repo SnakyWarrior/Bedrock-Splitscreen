@@ -453,7 +453,6 @@ static void vvCount(char const* what, void* ret, Args8 a, Args8 b, Args8 c) {
     gVvCalls[fmt::format("{} from {:X} this {:X} a2 {:X} a3 {:X}", what, uintptr_t(ret) - gameBase(), a, b, c)]++;
 }
 static void frameImplDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
-    vvCount("frameImpl", _ReturnAddress(), a, b, c);
     reinterpret_cast<void (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gFrameImplOrig)(a, b, c, d, e, f, g, h);
 }
 // drawScene (rva BB95720): 4th argument points at a gsl::span<PassCamera const>, logged as both words since the order is unsure
@@ -472,16 +471,27 @@ static std::atomic<unsigned> gVvFrame{0};
 // BB44450 gets frameImpl's per-frame view list (3rd/2nd arg = &vector of 0x618-byte views); frameImpl renders the first
 // view whose +0x614 is 0 (loop at 55F1AF9). "vvskip 3" marks view 0 on odd frames so the second view is picked.
 static ll::memory::FuncPtr gViewsOrig;
+static std::atomic<int> gFrameDump{0};
 static uintptr_t viewsDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
     auto r = reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gViewsOrig)(a, b, c, d, e, f, g, h);
     auto vec = reinterpret_cast<char**>(b);
+    // research "framedump": log both views (0x618 each) and the first shadow cascade set (frame +0x3A0, 0x148) as hex dwords
+    if (vec && vec[0] && vec[1] >= vec[0] && gFrameDump.exchange(0)) {
+        auto dump = [](char const* what, char const* p, int size) {
+            std::string line = fmt::format("{}:", what);
+            for (int off = 0; off < size; off += 4) line += fmt::format(" {:X}={:08X}", off, *reinterpret_cast<uint32_t const*>(p + off));
+            note("{}", line);
+        };
+        for (char* v = vec[0]; v + 0x618 <= vec[1]; v += 0x618) dump("view", v, 0x618);
+        dump("set0", reinterpret_cast<char const*>(b) - 0x68 + 0x3A0, 0x148);
+    }
     if (vec && vec[0] && vec[1] >= vec[0]) {
         size_t      n = size_t(vec[1] - vec[0]) / 0x618;
         std::string flags;
         for (size_t i = 0; i < n && i < 8; ++i) flags += fmt::format(" {}", *reinterpret_cast<int*>(vec[0] + i * 0x618 + 0x614));
         if (gVvSkip == 3 && n >= 2 && (gVvFrame & 1)) *reinterpret_cast<int*>(vec[0] + 0x614) = 1;
         std::lock_guard lock(gDeclaredLock);
-        gVvCalls[fmt::format("views {}:{}", n, flags)]++;
+        gVvCalls[fmt::format("views {}:{} cascade sets {}", n, flags, *reinterpret_cast<uint64_t const*>(b - 0x68 + 0x8C0))]++; // b = &frame+0x68
     }
     return r;
 }
@@ -666,6 +676,7 @@ static void runTrigger(std::string const& cmd, int arg) {
         return note("trigger slot: no split-screen player on controller {}", arg);
     }
     if (cmd == "camdump") gCamDump = 1;
+    if (cmd == "framedump") gFrameDump = 1;
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
     if (cmd == "vvfirst") note("vvfirst: {}", gVvFirst = arg);
     if (cmd == "vvskip") note("vvskip: {}", gVvSkip = arg);
