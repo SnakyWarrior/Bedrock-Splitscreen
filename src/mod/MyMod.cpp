@@ -708,6 +708,17 @@ static uintptr_t viewsDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 
     auto r = reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gViewsOrig)(a, b, c, d, e, f, g, h);
     auto vec = reinterpret_cast<char**>(b);
     gLastFrame = reinterpret_cast<char*>(b) - 0x68;
+    // the frame time (+0xea0, drives the caustics frame at 560B324) comes from one player's clock or the other's; when one is
+    // paused it goes back and forth and the shared caustics state jumps every frame: keep it from going backwards
+    if (static float last = 0; vec && vec[1] - vec[0] == 2 * 0x618) {
+        static int back = 0;
+        float&     t    = *reinterpret_cast<float*>(gLastFrame + 0xea0);
+        if (t >= last || ++back > 120) last = t, back = 0; // 120 backward frames in a row: a real restart (new world)
+        else {
+            { std::lock_guard lock(gDeclaredLock); gVvCalls["caustics time held"]++; }
+            t = last;
+        }
+    }
     // experiment "vvtwice": frameImpl takes the shadow cascades of views[0] only (view +0x378), so run it once per view:
     // pass 0 sees only the first view, pass 1 only the second; frameImplDetour restores the list afterwards
     if (gVvPass >= 0 && vec && vec[1] - vec[0] == 2 * 0x618) {
