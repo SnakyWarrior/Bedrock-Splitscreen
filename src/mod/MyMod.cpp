@@ -1,3 +1,5 @@
+#include <windows.h>
+#include <tlhelp32.h>
 #include "mod/MyMod.h"
 
 #include <algorithm>
@@ -404,6 +406,8 @@ static std::string accountMsaId(uint64_t xuid) {
 }
 
 static void testMainMenu(int mode); // research
+static void armWatch();
+static void joinAs(IMinecraftGame& game, int controllerId, int sub);
 static void openSettings(int who);
 static void openPlayersMenu(int controller, int pad, int who, int tab, int focus);
 static void askToJoin(IMinecraftGame& game, int controller);
@@ -415,8 +419,11 @@ static void joinFresh(IMinecraftGame& game, int controller, int sub);
 // "vvc 0x<rva>" makes it see one screen. 206A115 is the settings lock, on by default.
 static std::set<uintptr_t> gVvSites{0x206A115};
 static std::set<uintptr_t> gVvCountSites{0x876A50}; // 876A50: on join the game drops the lighting model from VV when count > 1
+static std::atomic<int>    gMaxViewId{0};
+static std::atomic<int>    gViewNames{0}; // "viewnames": log the next frame's bgfx view ids and names
 static std::atomic<int>   gSplitCount{1}; // last split-screen count the game reported
-static std::atomic<int>   gVvMaxPlayers{2}; // "vvmax N": up to how many players VV stays on (above that the game drops it)
+static std::atomic<int>   gVvMaxPlayers{2}; // "vvmax N": up to how many players VV stays on. VV needs ~128 bgfx views per
+                                            // player screen and bgfx has 256: a 3rd screen overflows bgfx's view arrays (freeze)
 static bool splitActiveDetour(void* self) {
     auto orig = reinterpret_cast<bool (*)(void*)>(gCfg["isSplitScreenActive"].origin)(self);
     auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
@@ -788,6 +795,31 @@ static void patchBgfxDynamicTextures() {
     VirtualProtect(at, 17, old, &old);
     FlushInstructionCache(GetCurrentProcess(), at, 17);
 }
+// bgfx's init (BC62A90) picks single-threaded mode only when it runs on the thread that called bgfx::renderFrame first.
+// With VV on, a 3rd player makes the game re-init bgfx from another thread: bgfx then waits for a render thread that the game
+// never runs (frame() blocks in renderSemWait, BC64EAE) and everything freezes. This game always renders inside frame(), so
+// keep it single-threaded: "sete dil" at BC62B03 becomes "mov dil, 1".
+static void patchBgfxSingleThreaded() {
+    auto at = reinterpret_cast<uint8_t*>(gameBase() + 0xBC62B03);
+    static uint8_t const orig[4] = {0x40, 0x0F, 0x94, 0xC7}, keep[4] = {0x40, 0xB7, 0x01, 0x90};
+    if (std::memcmp(at, orig, 4)) return note("bgfx: unexpected bytes at BC62B03, not patched");
+    DWORD old;
+    VirtualProtect(at, 4, PAGE_EXECUTE_READWRITE, &old);
+    std::memcpy(at, keep, 4);
+    VirtualProtect(at, 4, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 4);
+}
+// research: who (re)initialises bgfx, from which thread
+static ll::memory::FuncPtr gBgfxInitOrig;
+static uintptr_t bgfxInitDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    void*       frames[16];
+    USHORT      n = RtlCaptureStackBackTrace(0, 16, frames, nullptr);
+    std::string where;
+    for (USHORT i = 0; i < n; ++i)
+        if (auto x = uintptr_t(frames[i]); x >= gameBase() && x < gameBase() + 0x13847000) where += fmt::format(" {:X}", x - gameBase());
+    note("bgfx init on thread {} from{}", GetCurrentThreadId(), where);
+    return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gBgfxInitOrig)(a, b, c, d, e, f, g, h);
+}
 // The per-client camera callback (944000) skips non-primary clients when deferred (VV) is on, jne at 9441BA: NOP it so every player gets VV
 static void patchVvAll(bool on) {
     auto at = reinterpret_cast<uint8_t*>(gameBase() + 0x9441BA);
@@ -906,7 +938,7 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameR
         for (auto& [k, c] : gDeclared) line += fmt::format(" | view {} #{}: {}", k.first, k.second, c);
         for (auto& [k, c] : gVvCalls) line += fmt::format(" | {}: {}", k, c);
         gVvCalls.clear();
-        note("vv: frames per renderer in 5 s:{}", line);
+        note("vv: frames per renderer in 5 s (max bgfx view {}):{}", gMaxViewId.exchange(0), line);
         gRenderCalls.clear();
         gDeclared.clear();
     }
@@ -969,6 +1001,9 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "shskip") note("shskip: {}", gShSkip = arg);
     if (cmd == "cascdump") gCascadeDump = 1;
     if (cmd == "unilog") note("unilog: {}", gUniLog = arg);
+    if (cmd == "watchst") armWatch();
+    if (cmd == "viewnames") gViewNames = 2;
+    if (cmd == "joinas") joinAs(game, arg, arg); // test: controller `arg` joins as split-screen player `arg` without the menu
     if (cmd == "vvmax") note("vvmax: {}", gVvMaxPlayers = arg);
     if (cmd == "fpswap") note("fpswap: {}", gFpSwap = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
@@ -4948,9 +4983,66 @@ static void bgfxFatalDetour(Args8 code, Args8 fmt, Args8 c, Args8 d, Args8 e, Ar
     note("bgfx fatal {} from {:X}: {}", int(code), uintptr_t(_ReturnAddress()) - gameBase(), reinterpret_cast<char const*>(fmt));
     reinterpret_cast<void (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gBgfxFatalOrig)(code, fmt, c, d, e, f, g, h);
 }
+// research: bgfx view ids (setViewName BC75430, called once per frame-graph pass from E90124F); bgfx has 256 views
+static ll::memory::FuncPtr gSetViewNameOrig;
+static uintptr_t setViewNameDetour(Args8 ctx, Args8 id, Args8 name, Args8 d) {
+    if (int v = uint16_t(id); v > gMaxViewId) gMaxViewId = v;
+    if (gViewNames > 0) { // collect every view id with its name for 2 seconds, then log them in order
+        static std::map<int, std::string>             seen;
+        static std::chrono::steady_clock::time_point since;
+        static std::mutex                              m;
+        std::lock_guard                                lock(m);
+        auto                                           now = std::chrono::steady_clock::now();
+        if (seen.empty()) since = now;
+        seen[uint16_t(id)] = name ? std::string(std::string_view(reinterpret_cast<char const*>(name)).substr(0, 48)) : "?";
+        if (now - since > std::chrono::seconds(2)) {
+            std::string line;
+            for (auto& [v, n] : seen) line += fmt::format(" {}={}", v, n);
+            note("bgfx views ({}):{}", seen.size(), line);
+            seen.clear(), gViewNames = 0;
+        }
+    }
+    return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8)>(gSetViewNameOrig)(ctx, id, name, d);
+}
+// research "watchst": hardware write watchpoint (DR0) on bgfx's single-threaded flag (s_ctx + 0x1ebf2f1) on every thread
+static uintptr_t gWatchAddr = 0;
+static void armWatch() {
+    auto ctx = *reinterpret_cast<uintptr_t*>(gameBase() + 0xBC6246F + 0x6e7d2d9);
+    if (!ctx) return note("watchst: no bgfx context");
+    gWatchAddr = ctx + 0x1ebf2f1;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    THREADENTRY32 te{sizeof(te)};
+    int armed = 0;
+    for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+        HANDLE t = OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID);
+        if (!t) continue;
+        SuspendThread(t);
+        CONTEXT c{};
+        c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(t, &c)) {
+            c.Dr0 = gWatchAddr, c.Dr7 = (c.Dr7 & ~0xF0003ull) | 1 | (1ull << 16); // L0, write, 1 byte
+            armed += SetThreadContext(t, &c) ? 1 : 0;
+        }
+        ResumeThread(t), CloseHandle(t);
+    }
+    CloseHandle(snap);
+    note("watchst: flag {:X} = {}, armed on {} threads", gWatchAddr, *reinterpret_cast<uint8_t*>(gWatchAddr), armed);
+}
 // research: log where exceptions are thrown (first 40 distinct stacks), to find what cuts a VV frame short with 3+ players
 static LONG CALLBACK exceptionLogger(EXCEPTION_POINTERS* info) {
     auto code = info->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_SINGLE_STEP && (info->ContextRecord->Dr6 & 1)) {
+        void*       frames[24];
+        USHORT      n = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+        std::string where;
+        for (USHORT i = 0; i < n; ++i)
+            if (auto a = uintptr_t(frames[i]); a >= gameBase() && a < gameBase() + 0x13847000) where += fmt::format(" {:X}", a - gameBase());
+        note("watchst: flag now {} by thread {} rip {:X} at{}", *reinterpret_cast<uint8_t*>(gWatchAddr), GetCurrentThreadId(),
+             info->ContextRecord->Rip - gameBase(), where);
+        info->ContextRecord->Dr6 = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (code != 0xE06D7363 && code != EXCEPTION_ACCESS_VIOLATION && code != 0xC0000409) return EXCEPTION_CONTINUE_SEARCH;
     void* frames[24];
     USHORT n    = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
@@ -5095,6 +5187,11 @@ bool MyMod::enable() {
                      &gEndFrameOrig, ll::memory::HookPriority::Normal);
     patchVvAll(true); // VV for every split-screen player
     patchBgfxDynamicTextures();
+    patchBgfxSingleThreaded();
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC75430), reinterpret_cast<ll::memory::FuncPtr>(&setViewNameDetour),
+                     &gSetViewNameOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC62A90), reinterpret_cast<ll::memory::FuncPtr>(&bgfxInitDetour),
+                     &gBgfxInitOrig, ll::memory::HookPriority::Normal);
     { // experiment: inline hooks, the game also calls these directly, past the vtable
         auto inlineHook = [](ll::memory::FuncPtr* slot, ll::memory::FuncPtr detour, char const* name) {
             if (!slot) return;
