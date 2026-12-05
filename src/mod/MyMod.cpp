@@ -434,7 +434,8 @@ static int splitCountDetour(void* self) {
     std::lock_guard   lock(m);
     static std::set<std::pair<uintptr_t, int>> seen;
     if (seen.insert({rva, orig}).second) note("vv: {} called from {:X}: game said {}", names[Which], rva, orig);
-    return gVvCountSites.contains(rva) ? 1 : orig;
+    // VV only renders two views correctly (a 3rd player crashed the game): from 3 players on let the game drop it as usual
+    return gVvCountSites.contains(rva) && orig <= 2 ? 1 : orig;
 }
 // which player views declare their render passes, and with which number (PlayerRenderView::_declarePasses, rva 6BFBBF0)
 static ll::memory::FuncPtr gDeclareOrig;
@@ -487,6 +488,8 @@ static thread_local int    gFpLen = 1;
 static thread_local Args8  gCascShift    = 0; // in the second pass: skip this many shadow draw entries (view 0's) to reach view 1's
 static thread_local char*  gViewsSwapped = nullptr; // views[0] while it holds player 2's +0x370..+0x378 (saved bytes below)
 static thread_local char   gViewsSaved[8];
+static thread_local char   gFpSaved[0x24];    // views[0] +0x4ac..+0x4d0 while it holds player 2's (first-person shadow pass)
+static std::atomic<int>    gFpSwap{1};        // "fpswap 0|1": give player 2's pass its own first-person shadow data
 static std::atomic<int>    gCascadeDump{0};
 static uintptr_t cascadeDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h, Args8 i, Args8 j, Args8 k, Args8 l) { // 12 arguments (stack up to +0x58)
     auto stack = reinterpret_cast<Args8*>(_AddressOfReturnAddress());
@@ -523,6 +526,25 @@ static uintptr_t cascadeDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args
     }
     return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gCascadeOrig)(a, b, c, d, e, f, g, h, i, j, k, l);
 }
+// first-person player shadow pass (BB600D0, called at 55F5D5D): BB44450 builds one 0x170 entry per view (from view +0x390)
+// into frameImpl's list at rbp+0x13e8, but frameImpl hands every pass the first one, player 1's. In player 2's pass, swap
+// in the 2nd entry: 8th arg is frameImpl's copy of it (copy ctor 56674C0, dtor 56676B0), 6th arg = &rbp[0x28d0].
+static ll::memory::FuncPtr gFpPassOrig;
+static uintptr_t fpPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h, Args8 i, Args8 j) {
+    auto orig = reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gFpPassOrig);
+    if (uintptr_t(_ReturnAddress()) - gameBase() != 0x55F5D62) return orig(a, b, c, d, e, f, g, h, i, j);
+    char*  rbp   = reinterpret_cast<char*>(f) - 0x28d0;
+    char*  beg   = *reinterpret_cast<char**>(rbp + 0x13e8);
+    size_t n     = size_t(*reinterpret_cast<char**>(rbp + 0x13f0) - beg) / 0x170;
+    { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("fp shadow pass {} entries {}", gCascListCall, n)]++; }
+    if (gFpSwap && gVvTwice == 9 && gCascListCall == 2 && n >= 2) {
+        auto copy = reinterpret_cast<void (*)(Args8, char*)>(gameBase() + 0x56674C0);
+        auto dtor = reinterpret_cast<void (*)(Args8)>(gameBase() + 0x56676B0);
+        dtor(h), copy(h, beg + 0x170);
+        *reinterpret_cast<uint16_t*>(rbp + 0x28c8) = std::max<uint16_t>(*reinterpret_cast<uint16_t*>(beg + 0x170 + 0xc), 1);
+    }
+    return orig(a, b, c, d, e, f, g, h, i, j);
+}
 // experiment "vvtwice 5": frameImpl builds its shadow cascade list (BB4A800, call at 55F5A22) from views[0]'s cascades only, while
 // BB44450 already made a shadow draw entry for every view's cascade. Hand BB4A800 the cascades of all views, back to back.
 static ll::memory::FuncPtr gCascListOrig;
@@ -546,6 +568,14 @@ static uintptr_t cascListDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
             // frameImpl is a loop over the views, but it also reads views[0] +0x370 (float, at 55F9D93) and +0x374 (RGBA8, at
             // 55F8F1B) directly: give player 2's pass its own values, frameImplDetour swaps them back
             std::memcpy(gViewsSaved, views[0] + 0x370, 8), std::memcpy(views[0] + 0x370, v + 0x370, 8), gViewsSwapped = views[0];
+            // the first-person shadow pass (BB600D0, called at 55F5D5D) also reads views[0] +0x4ac and +0x4cc
+            if (static bool once; !once) {
+                once = true;
+                std::string h0, h1;
+                for (int i = 0; i < 0x24; i++) h0 += fmt::format("{:02x}", uint8_t(views[0][0x4ac + i])), h1 += fmt::format("{:02x}", uint8_t(v[0x4ac + i]));
+                note("fp view0 +4ac: {}", h0), note("fp view1 +4ac: {}", h1);
+            }
+            std::memcpy(gFpSaved, views[0] + 0x4ac, 0x24);
             Args8 span[2]{Args8(*reinterpret_cast<char**>(v + 0x380) - *reinterpret_cast<char**>(v + 0x378)) / 0x140, *reinterpret_cast<Args8*>(v + 0x378)};
             gCascShift = (*reinterpret_cast<char**>(views[0] + 0x380) - *reinterpret_cast<char**>(views[0] + 0x378)) / 0x140; // view 0's entry count
             return orig(a, reinterpret_cast<Args8>(span), c, d);
@@ -631,7 +661,7 @@ static void frameImplDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f
     if (!gVvTwice || gVvTwice >= 5) {
         orig(a, b, c, d, e, f, g, h);
         if (gFpByte) std::memcpy(gFpByte, gFpOld, gFpLen), gFpByte = nullptr;
-        if (gViewsSwapped) std::memcpy(gViewsSwapped + 0x370, gViewsSaved, 8), gViewsSwapped = nullptr;
+        if (gViewsSwapped) std::memcpy(gViewsSwapped + 0x370, gViewsSaved, 8), std::memcpy(gViewsSwapped + 0x4ac, gFpSaved, 0x24), gViewsSwapped = nullptr;
         return;
     }
     if (gVvTwice == 3) {
@@ -923,6 +953,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "shskip") note("shskip: {}", gShSkip = arg);
     if (cmd == "cascdump") gCascadeDump = 1;
     if (cmd == "unilog") note("unilog: {}", gUniLog = arg);
+    if (cmd == "fpswap") note("fpswap: {}", gFpSwap = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
@@ -5000,6 +5031,8 @@ bool MyMod::enable() {
                      &gCascadeOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBB4A800), reinterpret_cast<ll::memory::FuncPtr>(&cascListDetour),
                      &gCascListOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBB600D0), reinterpret_cast<ll::memory::FuncPtr>(&fpPassDetour),
+                     &gFpPassOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x567BC30), reinterpret_cast<ll::memory::FuncPtr>(&mat4Detour),
                      &gMat4Orig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x567ADB0), reinterpret_cast<ll::memory::FuncPtr>(&vec4Detour),
