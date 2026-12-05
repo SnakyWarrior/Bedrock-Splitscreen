@@ -422,8 +422,14 @@ static std::set<uintptr_t> gVvCountSites{0x876A50}; // 876A50: on join the game 
 static std::atomic<int>    gMaxViewId{0};
 static std::atomic<int>    gViewNames{0}; // "viewnames": log the next frame's bgfx view ids and names
 static std::atomic<int>   gSplitCount{1}; // last split-screen count the game reported
-static std::atomic<int>   gVvMaxPlayers{2}; // "vvmax N": up to how many players VV stays on. VV needs ~128 bgfx views per
-                                            // player screen and bgfx has 256: a 3rd screen overflows bgfx's view arrays (freeze)
+static std::atomic<int>   gVvMaxPlayers{4}; // "vvmax N": up to how many players VV may stay on
+// bgfx has 256 views. VV takes ~60 per player screen with reflections, bloom and upscaling off, ~120 with them on, and
+// 3 players already lay out 4 screens. So 3+ players keep VV only if 4 screens of the last measurement fit.
+static std::atomic<int>   gViewsPerScreen{128}; // highest bgfx view id + 1 over the screens, from the last 5 s with VV kept
+static std::atomic<bool>  gVvKept{true};        // the count site's last answer kept VV (else the views measured are non-VV)
+static bool vvFits(int n) { // "vvmax 5" or more skips the fit check (testing)
+    return n <= gVvMaxPlayers && (n <= 2 || gVvMaxPlayers > 4 || gViewsPerScreen * 4 <= 252);
+}
 static bool splitActiveDetour(void* self) {
     auto orig = reinterpret_cast<bool (*)(void*)>(gCfg["isSplitScreenActive"].origin)(self);
     auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
@@ -432,7 +438,7 @@ static bool splitActiveDetour(void* self) {
     static std::set<std::pair<uintptr_t, bool>> seen;
     if (seen.insert({rva, orig}).second) note("vv: isSplitScreenActive called from {:X}: game said {}", rva, orig);
     // the VV settings stay unlocked up to gVvMaxPlayers
-    return gVvSites.contains(rva) && gSplitCount <= gVvMaxPlayers ? false : orig;
+    return gVvSites.contains(rva) && vvFits(gSplitCount) ? false : orig;
 }
 template <int Which>
 static int splitCountDetour(void* self) {
@@ -446,7 +452,9 @@ static int splitCountDetour(void* self) {
     static std::set<std::pair<uintptr_t, int>> seen;
     if (seen.insert({rva, orig}).second) note("vv: {} called from {:X}: game said {}", names[Which], rva, orig);
     // above gVvMaxPlayers let the game drop VV as usual
-    return gVvCountSites.contains(rva) && orig <= gVvMaxPlayers ? 1 : orig;
+    if (!gVvCountSites.contains(rva)) return orig;
+    gVvKept = orig <= 1 || vvFits(orig);
+    return vvFits(orig) ? 1 : orig;
 }
 // which player views declare their render passes, and with which number (PlayerRenderView::_declarePasses, rva 6BFBBF0)
 static ll::memory::FuncPtr gDeclareOrig;
@@ -938,7 +946,9 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameR
         for (auto& [k, c] : gDeclared) line += fmt::format(" | view {} #{}: {}", k.first, k.second, c);
         for (auto& [k, c] : gVvCalls) line += fmt::format(" | {}: {}", k, c);
         gVvCalls.clear();
-        note("vv: frames per renderer in 5 s (max bgfx view {}):{}", gMaxViewId.exchange(0), line);
+        int maxView = gMaxViewId.exchange(0), n = gSplitCount;
+        if (maxView && gVvKept) gViewsPerScreen = (maxView + 1) / (n >= 3 ? 4 : std::max(n, 1));
+        note("vv: frames per renderer in 5 s (max bgfx view {}, {} per screen):{}", maxView, gViewsPerScreen.load(), line);
         gRenderCalls.clear();
         gDeclared.clear();
     }
@@ -5004,6 +5014,21 @@ static uintptr_t setViewNameDetour(Args8 ctx, Args8 id, Args8 name, Args8 d) {
     }
     return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8)>(gSetViewNameOrig)(ctx, id, name, d);
 }
+// E9011C0 starts a frame-graph pass on its bgfx view (the pass object is *arg4, its view id the word at +8). An id past
+// 255 would write past bgfx's per-view arrays and freeze the game, so such passes share view 255: that screen draws
+// wrong but the game keeps running (only if VV is turned up while 3+ players play; vvFits stops it on join)
+static ll::memory::FuncPtr gPassBeginOrig;
+static uintptr_t passBeginDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    if (auto pass = d ? *reinterpret_cast<char**>(d) : nullptr) {
+        auto& id = *reinterpret_cast<uint16_t*>(pass + 8);
+        if (id > 255 && id != 0xFFFF) {
+            static std::atomic<int> told{0};
+            if (!told++) note("bgfx view {} past 255: sharing view 255 (lower reflections/bloom/upscaling for 3+ players)", id);
+            id = 255;
+        }
+    }
+    return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gPassBeginOrig)(a, b, c, d, e, f, g, h);
+}
 // research "watchst": hardware write watchpoint (DR0) on bgfx's single-threaded flag (s_ctx + 0x1ebf2f1) on every thread
 static uintptr_t gWatchAddr = 0;
 static void armWatch() {
@@ -5188,6 +5213,8 @@ bool MyMod::enable() {
     patchVvAll(true); // VV for every split-screen player
     patchBgfxDynamicTextures();
     patchBgfxSingleThreaded();
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xE9011C0), reinterpret_cast<ll::memory::FuncPtr>(&passBeginDetour),
+                     &gPassBeginOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC75430), reinterpret_cast<ll::memory::FuncPtr>(&setViewNameDetour),
                      &gSetViewNameOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC62A90), reinterpret_cast<ll::memory::FuncPtr>(&bgfxInitDetour),
