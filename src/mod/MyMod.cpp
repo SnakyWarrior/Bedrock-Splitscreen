@@ -504,7 +504,8 @@ static void patchVvAll(bool on) {
     FlushInstructionCache(GetCurrentProcess(), at, 6);
     note("vvall: {}", on);
 }
-static std::atomic<int> gVvFirst{0}, gCamDump{0}, gVvOrigin{0};
+static std::atomic<int> gVvFirst{0}, gCamDump{0}, gVvOrigin{0}; // vvfirst 2: alternate the first camera every frame
+static std::atomic<unsigned> gVvFrameSwap{0};
 // experiment "vvorigin 1|2": VV computes shadows around the first camera's position (entry +0x124) and every view is drawn relative
 // to its own position, so player 2 gets the shadows shifted. Move camera 2's origin onto camera 1's and put the difference into its
 // view matrices (+0x24 and +0xA4, 4x4 floats); 1 = column-major (translation at +0x30 of the matrix), 2 = row-major (at +0xC/+0x1C/+0x2C)
@@ -532,7 +533,7 @@ static void endFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
         }
     }
     // experiment "vvfirst 1": put player 2's camera first, to test if VV's shadows/lighting follow the first camera
-    if (auto ctx = reinterpret_cast<uintptr_t const*>(b); ctx && gVvFirst && ctx[0x40 / 8] - ctx[0x38 / 8] == 2 * 0x208)
+    if (auto ctx = reinterpret_cast<uintptr_t const*>(b); ctx && gVvFirst && ctx[0x40 / 8] - ctx[0x38 / 8] == 2 * 0x208 && (gVvFirst == 1 || (++gVvFrameSwap & 1)))
         std::swap_ranges(reinterpret_cast<char*>(ctx[0x38 / 8]), reinterpret_cast<char*>(ctx[0x38 / 8]) + 0x208, reinterpret_cast<char*>(ctx[0x38 / 8]) + 0x208);
     if (auto ctx = reinterpret_cast<uintptr_t const*>(b)) {
         std::lock_guard lock(gDeclaredLock);
