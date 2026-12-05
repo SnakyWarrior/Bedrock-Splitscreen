@@ -414,7 +414,8 @@ static void joinFresh(IMinecraftGame& game, int controller, int sub);
 // screen counts matter. Every new caller is logged; "vv 0x<rva>" makes that caller see "not split" (vv 0 clears),
 // "vvc 0x<rva>" makes it see one screen. 206A115 is the settings lock, on by default.
 static std::set<uintptr_t> gVvSites{0x206A115};
-static std::set<uintptr_t> gVvCountSites{0x876A50}; // 876A50: on join the game drops the lighting model from VV when count > 1
+static std::set<uintptr_t> gVvCountSites{0x876A50};
+static std::atomic<int>   gSplitCount{1}; // last split-screen count the game reported // 876A50: on join the game drops the lighting model from VV when count > 1
 static bool splitActiveDetour(void* self) {
     auto orig = reinterpret_cast<bool (*)(void*)>(gCfg["isSplitScreenActive"].origin)(self);
     auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
@@ -422,13 +423,15 @@ static bool splitActiveDetour(void* self) {
     std::lock_guard   lock(m);
     static std::set<std::pair<uintptr_t, bool>> seen;
     if (seen.insert({rva, orig}).second) note("vv: isSplitScreenActive called from {:X}: game said {}", rva, orig);
-    return gVvSites.contains(rva) ? false : orig;
+    // the VV settings stay unlocked for two players only: with 3+ (4 views) the VV renderer deadlocks against bgfx
+    return gVvSites.contains(rva) && gSplitCount <= 2 ? false : orig;
 }
 template <int Which>
 static int splitCountDetour(void* self) {
     static constexpr char const* names[] = {"client getSplitScreenCount", "game getSplitScreenCount"};
     int  orig = reinterpret_cast<int (*)(void*)>(gCfg[names[Which]].origin)(self);
     if (Which == 1) orig = uint8_t(orig); // IMinecraftGame's returns one byte
+    gSplitCount = orig;
     auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
     static std::mutex m;
     std::lock_guard   lock(m);
@@ -782,6 +785,20 @@ static ll::memory::FuncPtr gBuildViewOrig;
 static uintptr_t buildViewDetour(Args8 a0, Args8 a1, Args8 a2, Args8 a3, Args8 a4, Args8 a5, Args8 a6, Args8 a7, Args8 a8, Args8 a9, Args8 a10, Args8 a11, Args8 a12, Args8 a13, Args8 a14, Args8 a15, Args8 a16, Args8 a17, Args8 a18, Args8 a19, Args8 a20, Args8 a21, Args8 a22, Args8 a23) {
     { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("buildView id {} from {:X}", int(uint8_t(a1)), uintptr_t(_ReturnAddress()) - gameBase())]++; }
     return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gBuildViewOrig)(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23);
+}
+// bgfx's frame (BC661E0) fails fast with "Disabling dynamic texture handles is not supported" when the reset flags drop
+// 0x400000, which VV turned on. The game drops VV when a 3rd player joins (or from the settings), so that crashed. Keep the
+// flag on instead: the fatal call at BC666CB becomes "or dword [rsi+0x1ebf19c], 0x400000; jmp BC666FF".
+static void patchBgfxDynamicTextures() {
+    auto at = reinterpret_cast<uint8_t*>(gameBase() + 0xBC666CB);
+    static uint8_t const orig[17] = {0x48, 0x8D, 0x15, 0xE5, 0x49, 0xBA, 0x03, 0xB9, 0x02, 0x00, 0x00, 0x00, 0xE8, 0x34, 0x7E, 0xFF, 0xFF};
+    static uint8_t const keep[17] = {0x81, 0x8E, 0x9C, 0xF1, 0xEB, 0x01, 0x00, 0x00, 0x40, 0x00, 0xEB, 0x28, 0x90, 0x90, 0x90, 0x90, 0x90};
+    if (std::memcmp(at, orig, 17)) return note("bgfx: unexpected bytes at BC666CB, not patched");
+    DWORD old;
+    VirtualProtect(at, 17, PAGE_EXECUTE_READWRITE, &old);
+    std::memcpy(at, keep, 17);
+    VirtualProtect(at, 17, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 17);
 }
 // The per-client camera callback (944000) skips non-primary clients when deferred (VV) is on, jne at 9441BA: NOP it so every player gets VV
 static void patchVvAll(bool on) {
@@ -5059,6 +5076,7 @@ bool MyMod::enable() {
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x66226B0), reinterpret_cast<ll::memory::FuncPtr>(&endFrameDetour),
                      &gEndFrameOrig, ll::memory::HookPriority::Normal);
     patchVvAll(true); // VV for every split-screen player
+    patchBgfxDynamicTextures();
     { // experiment: inline hooks, the game also calls these directly, past the vtable
         auto inlineHook = [](ll::memory::FuncPtr* slot, ll::memory::FuncPtr detour, char const* name) {
             if (!slot) return;
