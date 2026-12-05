@@ -414,8 +414,9 @@ static void joinFresh(IMinecraftGame& game, int controller, int sub);
 // screen counts matter. Every new caller is logged; "vv 0x<rva>" makes that caller see "not split" (vv 0 clears),
 // "vvc 0x<rva>" makes it see one screen. 206A115 is the settings lock, on by default.
 static std::set<uintptr_t> gVvSites{0x206A115};
-static std::set<uintptr_t> gVvCountSites{0x876A50};
-static std::atomic<int>   gSplitCount{1}; // last split-screen count the game reported // 876A50: on join the game drops the lighting model from VV when count > 1
+static std::set<uintptr_t> gVvCountSites{0x876A50}; // 876A50: on join the game drops the lighting model from VV when count > 1
+static std::atomic<int>   gSplitCount{1}; // last split-screen count the game reported
+static std::atomic<int>   gVvMaxPlayers{2}; // "vvmax N": up to how many players VV stays on (above that the game drops it)
 static bool splitActiveDetour(void* self) {
     auto orig = reinterpret_cast<bool (*)(void*)>(gCfg["isSplitScreenActive"].origin)(self);
     auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
@@ -423,8 +424,8 @@ static bool splitActiveDetour(void* self) {
     std::lock_guard   lock(m);
     static std::set<std::pair<uintptr_t, bool>> seen;
     if (seen.insert({rva, orig}).second) note("vv: isSplitScreenActive called from {:X}: game said {}", rva, orig);
-    // the VV settings stay unlocked for two players only: with 3+ (4 views) the VV renderer deadlocks against bgfx
-    return gVvSites.contains(rva) && gSplitCount <= 2 ? false : orig;
+    // the VV settings stay unlocked up to gVvMaxPlayers
+    return gVvSites.contains(rva) && gSplitCount <= gVvMaxPlayers ? false : orig;
 }
 template <int Which>
 static int splitCountDetour(void* self) {
@@ -437,8 +438,8 @@ static int splitCountDetour(void* self) {
     std::lock_guard   lock(m);
     static std::set<std::pair<uintptr_t, int>> seen;
     if (seen.insert({rva, orig}).second) note("vv: {} called from {:X}: game said {}", names[Which], rva, orig);
-    // VV only renders two views correctly (a 3rd player crashed the game): from 3 players on let the game drop it as usual
-    return gVvCountSites.contains(rva) && orig <= 2 ? 1 : orig;
+    // above gVvMaxPlayers let the game drop VV as usual
+    return gVvCountSites.contains(rva) && orig <= gVvMaxPlayers ? 1 : orig;
 }
 // which player views declare their render passes, and with which number (PlayerRenderView::_declarePasses, rva 6BFBBF0)
 static ll::memory::FuncPtr gDeclareOrig;
@@ -491,12 +492,11 @@ static thread_local int    gFpLen = 1;
 static thread_local Args8  gCascShift    = 0; // in the second pass: skip this many shadow draw entries (view 0's) to reach view 1's
 static thread_local char*  gViewsSwapped = nullptr; // views[0] while it holds player 2's +0x370..+0x378 (saved bytes below)
 static thread_local char   gViewsSaved[8];
-static thread_local char   gFpSaved[0x24];    // views[0] +0x4ac..+0x4d0 while it holds player 2's (first-person shadow pass)
 static std::atomic<int>    gFpSwap{1};        // "fpswap 0|1": give player 2's pass its own first-person shadow data
 static std::atomic<int>    gCascadeDump{0};
 static uintptr_t cascadeDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h, Args8 i, Args8 j, Args8 k, Args8 l) { // 12 arguments (stack up to +0x58)
     auto stack = reinterpret_cast<Args8*>(_AddressOfReturnAddress());
-    if (gVvTwice == 9 && gCascListCall == 2 && gCascShift) g += gCascShift * 0x170; // player 2's own shadow draw entry
+    if (gVvTwice == 9 && gCascListCall >= 2 && gCascShift) g += gCascShift * 0x170; // this player's own shadow draw entry
     // fpskip 4/5/6: in player 2's shadow pass skip one group of object pools (component-mask tests `test eax, imm32` in BB4B6E0),
     // to find the one holding player 1's first-person shadow caster. Setting bit 31 in the mask makes every pool fail the test
     struct Group { uint32_t rva[2], imm[2]; };
@@ -540,11 +540,11 @@ static uintptr_t fpPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8
     char*  beg   = *reinterpret_cast<char**>(rbp + 0x13e8);
     size_t n     = size_t(*reinterpret_cast<char**>(rbp + 0x13f0) - beg) / 0x170;
     { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("fp shadow pass {} entries {}", gCascListCall, n)]++; }
-    if (gFpSwap && gVvTwice == 9 && gCascListCall == 2 && n >= 2) {
+    if (size_t pass = size_t(gCascListCall - 1); gFpSwap && gVvTwice == 9 && pass >= 1 && pass < n) {
         auto copy = reinterpret_cast<void (*)(Args8, char*)>(gameBase() + 0x56674C0);
         auto dtor = reinterpret_cast<void (*)(Args8)>(gameBase() + 0x56676B0);
-        dtor(h), copy(h, beg + 0x170);
-        *reinterpret_cast<uint16_t*>(rbp + 0x28c8) = std::max<uint16_t>(*reinterpret_cast<uint16_t*>(beg + 0x170 + 0xc), 1);
+        dtor(h), copy(h, beg + pass * 0x170);
+        *reinterpret_cast<uint16_t*>(rbp + 0x28c8) = std::max<uint16_t>(*reinterpret_cast<uint16_t*>(beg + pass * 0x170 + 0xc), 1);
     }
     return orig(a, b, c, d, e, f, g, h, i, j);
 }
@@ -556,31 +556,19 @@ static uintptr_t cascListDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
     if (uintptr_t(_ReturnAddress()) - gameBase() != 0x55F5A27 || !gLastFrame) return orig(a, b, c, d);
     int call = gCascListCall++;
     { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("cascade list built #{} in frameImpl", call)]++; }
-    if (gVvTwice == 9) { // per-view shadows: the second pass (player 2's view) builds its cascades from views[1]
-        auto views = reinterpret_cast<char**>(gLastFrame + 0x68);
-        if (call == 1 && views[1] - views[0] == 2 * 0x618) {
-            // the first-person player shadow (frame +0xd02 / +0xe38 bytes feed its pass at 55F8159) belongs to player 1 only:
-            // turn it off for player 2's pass, frameImplDetour puts it back
-            // fpskip 3: frame +0x2f4..+0x2f6 are the flags of the FirstPersonPlayerShadows uniform (set at 55F9F26)
-            if (int fp = gFpSkip; fp >= 1 && fp <= 3) {
-                gFpByte = gLastFrame + (fp == 1 ? 0xd02 : fp == 2 ? 0xe38 : 0x2f4);
-                gFpLen  = fp == 3 ? 3 : 1;
-                std::memcpy(gFpOld, gFpByte, gFpLen), std::memset(gFpByte, 0, gFpLen);
-            }
-            char* v = views[0] + 0x618;
+    if (gVvTwice == 9) { // per-view shadows: pass k (player k+1's view) builds its cascades from views[k]
+        auto   views = reinterpret_cast<char**>(gLastFrame + 0x68);
+        size_t bytes = size_t(views[1] - views[0]), n = bytes / 0x618;
+        if (call >= 1 && size_t(call) < n && bytes % 0x618 == 0) {
+            char* v = views[0] + call * 0x618;
             // frameImpl is a loop over the views, but it also reads views[0] +0x370 (float, at 55F9D93) and +0x374 (RGBA8, at
-            // 55F8F1B) directly: give player 2's pass its own values, frameImplDetour swaps them back
-            std::memcpy(gViewsSaved, views[0] + 0x370, 8), std::memcpy(views[0] + 0x370, v + 0x370, 8), gViewsSwapped = views[0];
-            // the first-person shadow pass (BB600D0, called at 55F5D5D) also reads views[0] +0x4ac and +0x4cc
-            if (static bool once; !once) {
-                once = true;
-                std::string h0, h1;
-                for (int i = 0; i < 0x24; i++) h0 += fmt::format("{:02x}", uint8_t(views[0][0x4ac + i])), h1 += fmt::format("{:02x}", uint8_t(v[0x4ac + i]));
-                note("fp view0 +4ac: {}", h0), note("fp view1 +4ac: {}", h1);
-            }
-            std::memcpy(gFpSaved, views[0] + 0x4ac, 0x24);
-            Args8 span[2]{Args8(*reinterpret_cast<char**>(v + 0x380) - *reinterpret_cast<char**>(v + 0x378)) / 0x140, *reinterpret_cast<Args8*>(v + 0x378)};
-            gCascShift = (*reinterpret_cast<char**>(views[0] + 0x380) - *reinterpret_cast<char**>(views[0] + 0x378)) / 0x140; // view 0's entry count
+            // 55F8F1B) directly: give each pass its own view's values, frameImplDetour puts view 0's back
+            if (!gViewsSwapped) std::memcpy(gViewsSaved, views[0] + 0x370, 8), gViewsSwapped = views[0];
+            std::memcpy(views[0] + 0x370, v + 0x370, 8);
+            auto cascades = [](char* view) { return (*reinterpret_cast<char**>(view + 0x380) - *reinterpret_cast<char**>(view + 0x378)) / 0x140; };
+            Args8 span[2]{Args8(cascades(v)), *reinterpret_cast<Args8*>(v + 0x378)};
+            gCascShift = 0; // BB44450 made the draw entries of all views back to back: skip those of the views before this one
+            for (int k = 0; k < call; ++k) gCascShift += int(cascades(views[0] + k * 0x618));
             return orig(a, reinterpret_cast<Args8>(span), c, d);
         }
         return orig(a, b, c, d);
@@ -664,7 +652,7 @@ static void frameImplDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f
     if (!gVvTwice || gVvTwice >= 5) {
         orig(a, b, c, d, e, f, g, h);
         if (gFpByte) std::memcpy(gFpByte, gFpOld, gFpLen), gFpByte = nullptr;
-        if (gViewsSwapped) std::memcpy(gViewsSwapped + 0x370, gViewsSaved, 8), std::memcpy(gViewsSwapped + 0x4ac, gFpSaved, 0x24), gViewsSwapped = nullptr;
+        if (gViewsSwapped) std::memcpy(gViewsSwapped + 0x370, gViewsSaved, 8), gViewsSwapped = nullptr;
         return;
     }
     if (gVvTwice == 3) {
@@ -713,7 +701,7 @@ static uintptr_t viewsDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 
     gLastFrame = reinterpret_cast<char*>(b) - 0x68;
     // the frame time (+0xea0, drives the caustics frame at 560B324) comes from one player's clock or the other's; when one is
     // paused it goes back and forth and the shared caustics state jumps every frame: keep it from going backwards
-    if (static float last = 0; vec && vec[1] - vec[0] == 2 * 0x618) {
+    if (static float last = 0; vec && vec[1] - vec[0] >= 2 * 0x618) {
         static int back = 0;
         float&     t    = *reinterpret_cast<float*>(gLastFrame + 0xea0);
         if (t >= last || ++back > 120) last = t, back = 0; // 120 backward frames in a row: a real restart (new world)
@@ -981,6 +969,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "shskip") note("shskip: {}", gShSkip = arg);
     if (cmd == "cascdump") gCascadeDump = 1;
     if (cmd == "unilog") note("unilog: {}", gUniLog = arg);
+    if (cmd == "vvmax") note("vvmax: {}", gVvMaxPlayers = arg);
     if (cmd == "fpswap") note("fpswap: {}", gFpSwap = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
@@ -4953,7 +4942,36 @@ bool MyMod::load() {
     return true;
 }
 
+// research: bgfx::fatal (BC5E510: code, printf format, args): code 4 is device lost (the game only sets a flag), others fail fast
+static ll::memory::FuncPtr gBgfxFatalOrig;
+static void bgfxFatalDetour(Args8 code, Args8 fmt, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    note("bgfx fatal {} from {:X}: {}", int(code), uintptr_t(_ReturnAddress()) - gameBase(), reinterpret_cast<char const*>(fmt));
+    reinterpret_cast<void (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gBgfxFatalOrig)(code, fmt, c, d, e, f, g, h);
+}
+// research: log where exceptions are thrown (first 40 distinct stacks), to find what cuts a VV frame short with 3+ players
+static LONG CALLBACK exceptionLogger(EXCEPTION_POINTERS* info) {
+    auto code = info->ExceptionRecord->ExceptionCode;
+    if (code != 0xE06D7363 && code != EXCEPTION_ACCESS_VIOLATION && code != 0xC0000409) return EXCEPTION_CONTINUE_SEARCH;
+    void* frames[24];
+    USHORT n    = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+    auto   base = gameBase(), end = base + 0x13847000;
+    std::string where;
+    uintptr_t   key = code;
+    for (USHORT i = 0, shown = 0; i < n && shown < 12; ++i)
+        if (auto a = uintptr_t(frames[i]); a >= base && a < end) where += fmt::format(" {:X}", a - base), key = key * 31 + a, ++shown;
+    static std::mutex          m;
+    static std::set<uintptr_t> seen;
+    {
+        std::lock_guard lock(m);
+        if (seen.size() >= 40 || !seen.insert(key).second) return EXCEPTION_CONTINUE_SEARCH;
+    }
+    note("exception {:X} thread {} at{}", code, GetCurrentThreadId(), where);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
 bool MyMod::enable() {
+    AddVectoredExceptionHandler(1, exceptionLogger);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC5E510), reinterpret_cast<ll::memory::FuncPtr>(&bgfxFatalDetour),
+                     &gBgfxFatalOrig, ll::memory::HookPriority::Normal);
     note("SplitScreenMod enabling");
     overlay::install(); // the game's Direct3D is up by now (at load a device could not be made yet)
     pads::start([](pads::Pad const& pad, uint16_t pressed) { // on the controllers' thread
