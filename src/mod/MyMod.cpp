@@ -94,6 +94,7 @@
 #include "mc/client/renderer/game/GameRenderer.h"
 #include "mc/client/renderer/game/LevelRenderer.h"
 #include "mc/client/renderer/game/LevelRendererCamera.h"
+#include "mc/options/option_types/IntOption.h"
 
 namespace my_mod {
 
@@ -413,7 +414,7 @@ static void joinFresh(IMinecraftGame& game, int controller, int sub);
 // screen counts matter. Every new caller is logged; "vv 0x<rva>" makes that caller see "not split" (vv 0 clears),
 // "vvc 0x<rva>" makes it see one screen. 206A115 is the settings lock, on by default.
 static std::set<uintptr_t> gVvSites{0x206A115};
-static std::set<uintptr_t> gVvCountSites;
+static std::set<uintptr_t> gVvCountSites{0x876A50}; // 876A50: on join the game drops the lighting model from VV when count > 1
 static bool splitActiveDetour(void* self) {
     auto orig = reinterpret_cast<bool (*)(void*)>(gCfg["isSplitScreenActive"].origin)(self);
     auto rva  = reinterpret_cast<uintptr_t>(_ReturnAddress()) - gameBase();
@@ -491,8 +492,45 @@ static uintptr_t buildViewDetour(Args8 a0, Args8 a1, Args8 a2, Args8 a3, Args8 a
     { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("buildView id {} from {:X}", int(uint8_t(a1)), uintptr_t(_ReturnAddress()) - gameBase())]++; }
     return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gBuildViewOrig)(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23);
 }
-static std::atomic<int> gVvFirst{0};
+// The per-client camera callback (944000) skips non-primary clients when deferred (VV) is on, jne at 9441BA: NOP it so every player gets VV
+static void patchVvAll(bool on) {
+    auto at = reinterpret_cast<uint8_t*>(gameBase() + 0x9441BA);
+    static uint8_t const orig[6] = {0x0F, 0x85, 0xD5, 0x19, 0x00, 0x00}, nops[6] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
+    if (std::memcmp(at, orig, 6) && std::memcmp(at, nops, 6)) return note("vvall: unexpected bytes, not patched");
+    DWORD old;
+    VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old);
+    std::memcpy(at, on ? nops : orig, 6);
+    VirtualProtect(at, 6, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), at, 6);
+    note("vvall: {}", on);
+}
+static std::atomic<int> gVvFirst{0}, gCamDump{0}, gVvOrigin{0};
+// experiment "vvorigin 1|2": VV computes shadows around the first camera's position (entry +0x124) and every view is drawn relative
+// to its own position, so player 2 gets the shadows shifted. Move camera 2's origin onto camera 1's and put the difference into its
+// view matrices (+0x24 and +0xA4, 4x4 floats); 1 = column-major (translation at +0x30 of the matrix), 2 = row-major (at +0xC/+0x1C/+0x2C)
+static void shareCameraOrigin(uintptr_t cam0, uintptr_t cam1, int layout) {
+    auto f  = [](uintptr_t p, int off) -> float& { return *reinterpret_cast<float*>(p + off); };
+    float d[3] = {f(cam1, 0x124) - f(cam0, 0x124), f(cam1, 0x128) - f(cam0, 0x128), f(cam1, 0x12C) - f(cam0, 0x12C)};
+    for (int m : {0x24, 0xA4}) {
+        auto at = [&](int row, int col) -> float& { return f(cam1, m + 4 * (layout == 1 ? col * 4 + row : row * 4 + col)); };
+        for (int row = 0; row < 3; ++row) at(row, 3) = -(at(row, 0) * d[0] + at(row, 1) * d[1] + at(row, 2) * d[2]);
+    }
+    for (int off : {0x124, 0x128, 0x12C}) f(cam1, off) = f(cam0, off);
+}
 static void endFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
+    if (auto ctx = reinterpret_cast<uintptr_t const*>(b); ctx && gVvOrigin && ctx[0x40 / 8] - ctx[0x38 / 8] == 2 * 0x208)
+        shareCameraOrigin(ctx[0x38 / 8], ctx[0x38 / 8] + 0x208, gVvOrigin);
+    // research "camdump": log every camera entry (0x208 bytes) as floats, to find the per-camera world origin
+    if (auto ctx = reinterpret_cast<uintptr_t const*>(b); ctx && gCamDump.exchange(0)) {
+        for (auto cam = ctx[0x38 / 8]; cam + 0x208 <= ctx[0x40 / 8]; cam += 0x208) {
+            std::string line = fmt::format("cam id {}:", *reinterpret_cast<uint8_t const*>(cam));
+            for (int off = 4; off + 4 <= 0x208; off += 4) {
+                float v = *reinterpret_cast<float const*>(cam + off);
+                line += fmt::format(" {:X}={:.6g}", off, v);
+            }
+            note("{}", line);
+        }
+    }
     // experiment "vvfirst 1": put player 2's camera first, to test if VV's shadows/lighting follow the first camera
     if (auto ctx = reinterpret_cast<uintptr_t const*>(b); ctx && gVvFirst && ctx[0x40 / 8] - ctx[0x38 / 8] == 2 * 0x208)
         std::swap_ranges(reinterpret_cast<char*>(ctx[0x38 / 8]), reinterpret_cast<char*>(ctx[0x38 / 8]) + 0x208, reinterpret_cast<char*>(ctx[0x38 / 8]) + 0x208);
@@ -514,6 +552,11 @@ static void endFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
 // experiment "vvskip": 1 skips the first-seen client's LevelRendererCamera::render on odd frames, 2 its renderLevel
 static void*                 gFirstLevel  = nullptr;
 static void*                 gFirstCamera = nullptr;
+// VV research: who changes int options (graphics mode: 1 Fancy, 2 Vibrant Visuals) when player 2 joins
+LL_AUTO_TYPE_INSTANCE_HOOK(VvOptionHook, ll::memory::HookPriority::Normal, IntOption, &IntOption::set, void, int value, bool save) {
+    note("option set {:X} to {} save {} from {:X}", reinterpret_cast<uintptr_t>(this), value, save, uintptr_t(_ReturnAddress()) - gameBase());
+    origin(value, save);
+}
 LL_AUTO_TYPE_INSTANCE_HOOK(VvLevelHook, ll::memory::HookPriority::Normal, LevelRenderer, &LevelRenderer::renderLevel, void, ScreenContext& sc, FrameRenderObject const& ro) {
     { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("renderLevel {}", (void*)this)]++; }
     if (!gFirstLevel) gFirstLevel = this;
@@ -621,22 +664,12 @@ static void runTrigger(std::string const& cmd, int arg) {
             }
         return note("trigger slot: no split-screen player on controller {}", arg);
     }
+    if (cmd == "camdump") gCamDump = 1;
+    if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
     if (cmd == "vvfirst") note("vvfirst: {}", gVvFirst = arg);
     if (cmd == "vvskip") note("vvskip: {}", gVvSkip = arg);
     if (cmd == "vvswap") note("vvswap: {}", gVvSwap = arg);
-    if (cmd == "vvall") { // experiment: the per-client camera callback (944000) skips non-primary clients when deferred (VV) is on, jne at 9441BA: 1 = add them all
-        auto at = reinterpret_cast<uint8_t*>(gameBase() + 0x9441BA);
-        static uint8_t const orig[6] = {0x0F, 0x85, 0xD5, 0x19, 0x00, 0x00}, nops[6] = {0x66, 0x0F, 0x1F, 0x44, 0x00, 0x00};
-        if (std::memcmp(at, orig, 6) && std::memcmp(at, nops, 6)) note("vvall: unexpected bytes, not patched");
-        else {
-            DWORD old;
-            VirtualProtect(at, 6, PAGE_EXECUTE_READWRITE, &old);
-            std::memcpy(at, arg ? nops : orig, 6);
-            VirtualProtect(at, 6, old, &old);
-            FlushInstructionCache(GetCurrentProcess(), at, 6);
-            note("vvall: {}", arg);
-        }
-    }
+    if (cmd == "vvall") patchVvAll(arg);
     if (cmd == "vv" || cmd == "vvc") { // experiment, see splitActiveDetour
         auto& sites = cmd == "vv" ? gVvSites : gVvCountSites;
         if (arg) sites.insert(uintptr_t(arg));
@@ -4709,6 +4742,7 @@ bool MyMod::enable() {
                      &gBuildViewOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x66226B0), reinterpret_cast<ll::memory::FuncPtr>(&endFrameDetour),
                      &gEndFrameOrig, ll::memory::HookPriority::Normal);
+    patchVvAll(true); // VV for every split-screen player
     { // experiment: inline hooks, the game also calls these directly, past the vtable
         auto inlineHook = [](ll::memory::FuncPtr* slot, ll::memory::FuncPtr detour, char const* name) {
             if (!slot) return;
