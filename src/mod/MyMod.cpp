@@ -414,7 +414,7 @@ static void openSettings(int who);
 static void openPlayersMenu(int controller, int pad, int who, int tab, int focus);
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
-static std::map<int, std::chrono::steady_clock::time_point> gJoiningPad; // XInput pad -> when its player was picked (client thread)
+static std::map<int, std::chrono::steady_clock::time_point> gJoiningPad; // pad -> when its player was picked (client thread)
 static void joinFresh(IMinecraftGame& game, int controller, int sub);
 // Experiment (Vibrant Visuals in split screen): which callers of ClientInstance::isSplitScreenActive and the split
 // screen counts matter. Every new caller is logged; "vv 0x<rva>" makes that caller see "not split" (vv 0 clears),
@@ -4571,9 +4571,9 @@ static void joinFresh(IMinecraftGame& game, int slot, int sub) {
 }
 
 // ---- The mod's own menu (see Overlay.cpp), moved by one controller only ----
-// The game knows a controller as a GameInput device in a controller slot; the mod reads buttons through XInput. They
+// The game knows a controller as a GameInput device in a controller slot; the mod reads its own GameInput pads. They
 // are matched by vendor:product id; between identical controllers, the one that last pressed Start or Home.
-static std::array<std::atomic<int64_t>, 4> gPadPressedAt{}; // XInput pad -> when it last pressed Start or Home
+static std::array<std::atomic<int64_t>, pads::kMaxPads> gPadPressedAt{}; // pad -> when it last pressed Start or Home
 
 static std::string slotDeviceName(int controller) {
     auto handler = controllerHandler();
@@ -4861,7 +4861,7 @@ static void askToJoin(IMinecraftGame& game, int controller) {
     startJoin(game, controller);
 }
 
-// Home: the menu of the player on that controller (nothing for a controller that is not playing).
+// Home: the menu of the player on that controller; on a controller that is not playing, the join menu (as Start).
 static void homePressed(pads::Pad pad) {
     int  controller = controllerOfPad(pad);
     auto client     = ll::service::getClientInstance();
@@ -4869,6 +4869,7 @@ static void homePressed(pads::Pad pad) {
     for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
         if (c && c->getControllerId() == controller) return openPlayersMenu(controller, pad.index, int(sub), 0, -1);
     note("menu: Home on controller {}, which is not playing", controller);
+    askToJoin(client->getMinecraftGame(), controller);
 }
 
 // IMinecraftGame::addSubClientInstanceAndAssociateToUser, as called by the game's join prompt.

@@ -7,8 +7,9 @@
 namespace pads {
 constexpr uint16_t kUp = 0x0001, kDown = 0x0002, kLeft = 0x0004, kRight = 0x0008, kStart = 0x0010, kLB = 0x0100, kRB = 0x0200,
                    kHome = 0x0400, kA = 0x1000, kB = 0x2000;
+constexpr int kMaxPads = 8;
 struct Pad {
-    int      index     = -1; // XInput user index
+    int      index     = -1; // the mod's own number for this controller, 0 to kMaxPads - 1, kept while it is connected
     bool     connected = false;
     uint16_t vid = 0, pid = 0;
     uint16_t buttons = 0; // the left stick pushed far counts as the d-pad

@@ -1,10 +1,13 @@
-// The controllers' buttons, read by the mod itself through XInput (the game reads them through GameInput and hands
-// them to players). XInput's hidden XInputGetStateEx (xinput1_4 ordinal 100) also reports the Home/Guide button, and
-// XInputGetCapabilitiesEx (ordinal 108) the controller's vendor and product id, which tie an XInput pad to the
-// game's GameInput device (the same "vid:pid" the mod logs for each controller slot).
+// The controllers' buttons, read by the mod itself through GameInput, like the game (which hands them to players), so
+// every controller the game takes works here too: Xbox ones, and others such as a Switch Pro or a pad in Switch mode,
+// which XInput does not see. A pad is told apart from the game's GameInput device by its "vid:pid", the same the mod
+// logs for each controller slot.
+// GameInput's gamepad state has no Home button: Xbox pads report it through XInput's hidden XInputGetStateEx
+// (xinput1_4 ordinal 100); other pads through a raw controller button, at an index known per controller.
 #include "mod/Pads.h"
 
 #include <windows.h>
+#include <GameInput.h>
 #include <xinput.h>
 
 #include <atomic>
@@ -19,20 +22,28 @@ void noteText(std::string const& text);
 
 namespace pads {
 namespace {
-struct CapabilitiesEx {
-    XINPUT_CAPABILITIES caps;
-    WORD                vendorId;
-    WORD                productId;
-    WORD                versionNumber;
-    WORD                unknown1;
-    DWORD               unknown2;
-};
-using GetStateEx        = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
-using GetCapabilitiesEx = DWORD(WINAPI*)(DWORD, DWORD, DWORD, CapabilitiesEx*);
+using GetStateEx = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
 
-std::mutex                         gLock;
-Pad                                gPads[4];
+std::mutex                                        gLock;
+Pad                                               gPads[kMaxPads];
+IGameInputDevice*                                 gDevice[kMaxPads]{}; // the device behind each pad (one reference)
 std::function<void(Pad const&, uint16_t pressed)> gOnPress;
+
+// the raw controller button that is Home, for pads whose gamepad state lacks it (-1: none known)
+// shortcut: none known yet (a Switch Pro's Home did not show among its raw buttons); add them as the log finds them
+int homeButton(uint16_t, uint16_t) { return -1; }
+
+uint16_t toButtons(GameInputGamepadState const& g) {
+    uint16_t b = 0;
+    auto     on = [&](GameInputGamepadButtons from, uint16_t to) { b |= (g.buttons & from) ? to : 0; };
+    on(GameInputGamepadMenu, kStart), on(GameInputGamepadA, kA), on(GameInputGamepadB, kB);
+    on(GameInputGamepadDPadUp, kUp), on(GameInputGamepadDPadDown, kDown), on(GameInputGamepadDPadLeft, kLeft);
+    on(GameInputGamepadDPadRight, kRight), on(GameInputGamepadLeftShoulder, kLB), on(GameInputGamepadRightShoulder, kRB);
+    // the left stick pushed far counts as the d-pad
+    b |= (g.leftThumbstickY > 0.6f ? kUp : 0) | (g.leftThumbstickY < -0.6f ? kDown : 0) | (g.leftThumbstickX < -0.6f ? kLeft : 0)
+       | (g.leftThumbstickX > 0.6f ? kRight : 0);
+    return b;
+}
 } // namespace
 
 void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
@@ -41,35 +52,80 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
         gOnPress = std::move(onPress);
     }
     std::thread([] {
-        auto lib   = LoadLibraryW(L"xinput1_4.dll");
-        auto state = lib ? reinterpret_cast<GetStateEx>(GetProcAddress(lib, MAKEINTRESOURCEA(100))) : nullptr;
-        auto caps  = lib ? reinterpret_cast<GetCapabilitiesEx>(GetProcAddress(lib, MAKEINTRESOURCEA(108))) : nullptr;
-        if (!state) return my_mod::noteText("pads: XInput not available, the mod cannot read controllers itself");
-        my_mod::noteText("pads: reading controllers through XInput");
-        uint16_t last[4]{};
-        bool     had[4]{};
+        IGameInput* input = nullptr;
+        if (FAILED(GameInputCreate(&input)) || !input)
+            return my_mod::noteText("pads: GameInput not available, the mod cannot read controllers itself");
+        auto xinput = LoadLibraryW(L"xinput1_4.dll");
+        auto xstate = xinput ? reinterpret_cast<GetStateEx>(GetProcAddress(xinput, MAKEINTRESOURCEA(100))) : nullptr;
+        // connects and disconnects (and the ones there now, before RegisterDeviceCallback returns)
+        GameInputCallbackToken token{};
+        input->RegisterDeviceCallback(
+            nullptr, GameInputKindGamepad, GameInputDeviceConnected, GameInputBlockingEnumeration, nullptr,
+            [](GameInputCallbackToken, void*, IGameInputDevice* device, uint64_t, GameInputDeviceStatus now, GameInputDeviceStatus) {
+                std::lock_guard lock(gLock);
+                int             slot = -1, free = -1;
+                for (int i = 0; i < kMaxPads; ++i) {
+                    if (gDevice[i] == device) slot = i;
+                    if (!gDevice[i] && free < 0) free = i;
+                }
+                auto info = device->GetDeviceInfo();
+                if (now & GameInputDeviceConnected) {
+                    if (slot >= 0 || free < 0) return;
+                    device->AddRef();
+                    gDevice[free] = device;
+                    gPads[free]   = {free, true, info->vendorId, info->productId, 0};
+                    my_mod::noteText(fmt::format("pads: pad {} is {:04X}:{:04X}", free, info->vendorId, info->productId));
+                } else if (slot >= 0) {
+                    gDevice[slot]->Release();
+                    gDevice[slot] = nullptr;
+                    gPads[slot]   = {slot, false, info->vendorId, info->productId, 0};
+                    my_mod::noteText(fmt::format("pads: pad {} ({:04X}:{:04X}) is gone", slot, info->vendorId, info->productId));
+                }
+            },
+            &token
+        );
+        my_mod::noteText("pads: reading controllers through GameInput");
+        uint16_t last[kMaxPads]{};
         for (;;) {
-            for (DWORD i = 0; i < 4; ++i) {
+            // XInput's Home, by XInput pad: given to the Xbox pads (vendor 045E) in order
+            bool xhome[4]{};
+            for (DWORD i = 0; xstate && i < 4; ++i) {
                 XINPUT_STATE s{};
-                bool         here = state(i, &s) == ERROR_SUCCESS;
-                Pad          pad;
+                xhome[i] = xstate(i, &s) == ERROR_SUCCESS && (s.Gamepad.wButtons & kHome);
+            }
+            int xboxSeen = 0;
+            for (int i = 0; i < kMaxPads; ++i) {
+                Pad                                       pad;
                 std::function<void(Pad const&, uint16_t)> onPress;
                 {
                     std::lock_guard lock(gLock);
-                    if (here && !had[i]) {
-                        CapabilitiesEx c{};
-                        if (caps && caps(1, i, 0, &c) == ERROR_SUCCESS) gPads[i].vid = c.vendorId, gPads[i].pid = c.productId;
-                        my_mod::noteText(fmt::format("pads: XInput pad {} is {:04X}:{:04X}", i, gPads[i].vid, gPads[i].pid));
+                    uint16_t        buttons = 0;
+                    if (auto device = gDevice[i]) {
+                        IGameInputReading* reading = nullptr;
+                        auto kind = GameInputKind(GameInputKindGamepad | GameInputKindControllerButton);
+                        if (SUCCEEDED(input->GetCurrentReading(kind, device, &reading)) && reading) {
+                            GameInputGamepadState g{};
+                            if (reading->GetGamepadState(&g)) buttons = toButtons(g);
+                            bool     raw[64]{};
+                            uint32_t count = reading->GetControllerButtonState(64, raw);
+                            if (int home = homeButton(gPads[i].vid, gPads[i].pid); home >= 0 && count > uint32_t(home) && raw[home])
+                                buttons |= kHome;
+                            // research: which raw button a non-Xbox pad pressed (to find Home on more pads)
+                            static bool rawLast[kMaxPads][64]{};
+                            for (uint32_t j = 0; j < count && gPads[i].vid != 0x045E; ++j) {
+                                if (raw[j] && !rawLast[i][j])
+                                    my_mod::noteText(fmt::format("pads: pad {} ({:04X}:{:04X}) raw button {}", i, gPads[i].vid, gPads[i].pid, j));
+                                rawLast[i][j] = raw[j];
+                            }
+                            reading->Release();
+                        }
+                        // shortcut: XInput pads are matched to GameInput's Xbox pads by order; wrong only with several
+                        // Xbox pads connected in a different order, which then swaps whose Home it is
+                        if (gPads[i].vid == 0x045E && xboxSeen < 4 && xhome[xboxSeen++]) buttons |= kHome;
                     }
-                    had[i]              = here;
-                    gPads[i].index      = int(i);
-                    gPads[i].connected  = here;
-                    auto& g             = s.Gamepad;
-                    gPads[i].buttons    = !here ? 0
-                                                : uint16_t(g.wButtons | (g.sThumbLY > 20000 ? kUp : 0) | (g.sThumbLY < -20000 ? kDown : 0)
-                                                           | (g.sThumbLX < -20000 ? kLeft : 0) | (g.sThumbLX > 20000 ? kRight : 0));
-                    pad                 = gPads[i];
-                    onPress             = gOnPress;
+                    gPads[i].buttons = buttons;
+                    pad              = gPads[i];
+                    onPress          = gOnPress;
                 }
                 uint16_t pressed = pad.buttons & ~last[i];
                 last[i]          = pad.buttons;
@@ -82,6 +138,6 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
 
 std::vector<Pad> all() {
     std::lock_guard lock(gLock);
-    return {gPads, gPads + 4};
+    return {gPads, gPads + kMaxPads};
 }
 } // namespace pads

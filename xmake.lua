@@ -46,7 +46,7 @@ target("SplitScreenMod")
         set_toolchains("clang-cl")
     end
     add_packages("levilamina", "imgui")
-    add_syslinks("user32", "winhttp", "shell32", "ole32", "d3d12", "dxgi", "windowscodecs")
+    add_syslinks("user32", "winhttp", "shell32", "ole32", "d3d12", "dxgi", "windowscodecs", "GameInput")
     after_build(function (target) -- the pause-menu button's resource pack goes next to the dll
         local dest = path.join(os.projectdir(), "bin", target:name(), "resource_packs")
         os.tryrm(dest) -- copying onto an existing folder would nest it inside
