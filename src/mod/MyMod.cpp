@@ -91,7 +91,6 @@
 #include "mc/client/gui/screens/AbstractScene.h"
 #include "mc/world/actor/player/Player.h"
 #include "mc/world/level/Level.h"
-#include "ll/api/form/SimpleForm.h"
 #include "ll/api/service/Bedrock.h"
 #include "mc/client/player/LocalPlayer.h"
 #include "mc/deps/application/AppPlatform.h"
@@ -356,8 +355,6 @@ static ll::memory::FuncPtr* hookSlot(void* object, F method, ll::memory::FuncPtr
 
 // Test trigger, so a second player can be added without a second physical controller or cheats:
 // write "join <controller>" or "pads" lines into trigger.txt next to the mod; it is run on the client thread and deleted.
-static void offerPicker(SubClientId owner, bool fresh);
-static std::set<int> gNoMenuFor; // sub ids that just joined through the menu itself (client thread only)
 static thread_local bool tOurJoin = false; // joins the mod makes itself go through unchanged
 static GameControllerHandler_GameCore* controllerHandler();
 
@@ -407,10 +404,8 @@ static std::string accountMsaId(uint64_t xuid) {
                        h[3], h[4], h[5], h[6], h[7], h[8], h[9], h[10], h[11], h[12], h[13], h[14], h[15]);
 }
 
-static void testMainMenu(int mode); // research
 static void armWatch();
 static void joinAs(IMinecraftGame& game, int controllerId, int sub);
-static void openSettings(int who);
 static void openPlayersMenu(int controller, int pad, int who, int tab, int focus);
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
@@ -1017,7 +1012,6 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (!client) return note("trigger {}: no client instance", cmd);
     auto& game = client->getMinecraftGame();
     if (cmd == "pads") dumpPlayers(game); // the same as F9
-    if (cmd == "settings") openSettings(arg); // research: player `arg`'s Split screen menu (0 = player 1)
     if (cmd == "shot") overlay::screenshot((MyMod::getInstance().getSelf().getModDir() / "shot.png").wstring()); // research
     if (cmd == "menu") { // research: the mod's menu for controller `arg` (-1: player 1's), moved by nobody (see "press")
         int controller = arg >= 0 ? arg : 0;
@@ -1028,7 +1022,6 @@ static void runTrigger(std::string const& cmd, int arg) {
     }
     if (cmd == "press") overlay::press(-2, uint16_t(arg)); // research: buttons for the menu "menu" opened
     if (cmd == "close") overlay::close();
-    if (cmd == "menutest") testMainMenu(arg); // research: 0 own screens, 1 shared layer, 2 shared layer flushed
     if (cmd == "popmain") { // research: closes the top screen of the shared layer
         auto stack = client->getMainSceneStack().get().get();
         note("trigger popmain: closing {}", stack->getScreenName());
@@ -1140,29 +1133,13 @@ static std::atomic_bool gInWorld = false; // refreshed on the client thread, rea
 // Controllers that asked to join while no world was loaded (e.g. the game bringing players back when a world opens):
 // they are asked who they are once the world is up, so no controller keeps its player from the last world.
 static std::set<int> gAskLater; // client thread only
-// The mod's menus that are open, per player (see showMenu). A menu that got no answer in a minute is taken as
-// gone (e.g. it was sent while that player was still loading). Client thread only.
-static std::map<int, std::chrono::steady_clock::time_point> gMenus;
-static bool menuOpen(int sub) {
-    auto it = gMenus.find(sub);
-    return it != gMenus.end() && std::chrono::steady_clock::now() - it->second < std::chrono::minutes(1);
-}
-static void          startJoin(IMinecraftGame& game, int slot);
 static void          freeFirstPad(IMinecraftGame& game, void* pad);
 static void restoreFirstController(IMinecraftGame& game);
 static void*         firstPlayerPad();
 static std::atomic_bool  gFirstHasPad = false; // player 1 has a controller, for the pause menu (poll loop)
 static Player*       serverPlayer(SubClientId sub);
-static int           gFreshSlot = -1;  // the controller slot of gFreshSub
-static bool          gFreshRetried = false;
-static int           gFreshSub = -1; // saved player that just joined and still has to be asked about (client thread)
-static std::chrono::steady_clock::time_point gFreshAt;
-static void          openSettings(int who);
 static std::string   tr(std::string const& key, std::vector<std::string> const& params = {});
-static int           pausedPlayer();
 static bool          everyonePaused();
-static std::map<int, std::chrono::steady_clock::time_point> gSettingsOpen; // player -> when their Split screen menu opened
-static void          refreshSettings(std::string const& state);
 
 static std::atomic<int> gSecondsLeft = -1; // shown in the "controller lost" prompt; -1 when nobody is leaving
 
@@ -1359,17 +1336,6 @@ LL_AUTO_TYPE_INSTANCE_HOOK(
         closePauseThen(0, [] {});
         return ui::ViewRequest::None;
     });
-    registerButtonPressedHandler(_getNameId("button.splitscreen_menu"), [self = (void*)this](UIPropertyBag*) {
-        int who;
-        {
-            std::lock_guard lock(gPauseLock);
-            auto            it = gPauseOwner.find(self);
-            who                = it != gPauseOwner.end() ? it->second : pausedPlayer();
-        }
-        note("pause menu: Split screen pressed by player {}", who + 1);
-        closePauseThen(who, [who] { openSettings(who); });
-        return ui::ViewRequest::None;
-    });
     return result;
 }
 
@@ -1536,59 +1502,23 @@ static void pollTrigger() {
     GetWindowThreadProcessId(window, &pid);
     static int worldTicks = 0; // how long the world has been up, in polls
     worldTicks            = gInWorld ? worldTicks + 1 : 0;
-    // A menu sent while that player is still loading is lost: wait until they see their HUD.
-    auto seesHud = [&](int sub) {
-        if (!client) return false;
-        auto clients = client->getMinecraftGame().getClientInstanceMap();
-        auto it      = clients.find(SubClientId(sub));
-        return it != clients.end() && it->second && it->second->getTopScreenName().find("hud_screen") != std::string::npos;
-    };
     // The first controller is player 1's, as in the game: it works in the menus and in the world. It is freed from the
     // pause menu's button or the Split screen menu to play as someone else, and it comes back to player 1 whenever no
     // world is open (even if it was given to another player or freed), so it works in the main menu too.
     static int outsideTicks = 0;
     outsideTicks            = gInWorld ? 0 : outsideTicks + 1;
     if (client && !gInWorld && outsideTicks % 20 == 10) restoreFirstController(client->getMinecraftGame());
-    if (gFreshSub >= 0 && client) {
-        static int hidden = -1; // the stand-in is hidden as soon as it is in the world
-        auto standIn = serverPlayer(SubClientId(gFreshSub));
-        if (standIn && hidden != gFreshSub) {
-            hideStandIn(*standIn, true);
-            hidden = gFreshSub;
-        }
-        // The game sometimes drops a new player at once (right after a controller left player 1); try once more.
-        static bool seen = false;
-        bool        inGame = client->getMinecraftGame().getClientInstanceMap().contains(SubClientId(gFreshSub));
-        if (inGame) seen = true;
-        else if (seen) {
-            seen = false;
-            int slot = gFreshSlot;
-            gFreshSub = -1, hidden = -1;
-            if (!gFreshRetried) {
-                gFreshRetried = true;
-                note("picker: the new player was dropped by the game, joining again");
-                startJoin(client->getMinecraftGame(), slot);
-            }
-        }
-        if (gFreshSub >= 0 && standIn && seesHud(gFreshSub) && !menuOpen(gFreshSub)) {
-            offerPicker(SubClientId(gFreshSub), true);
-            gFreshSub     = -1;
-            hidden        = -1;
-            seen          = false;
-            gFreshRetried = false;
-        } else if (gFreshSub >= 0 && std::chrono::steady_clock::now() - gFreshAt > std::chrono::seconds(60)) gFreshSub = -1, hidden = -1;
-    }
     if (worldTicks > 0 && worldTicks % 20 == 0)
         if (auto level = ll::service::getLevel())
             level->forEachPlayer([](Player& player) {
                 int sub = int(player.getClientSubId());
-                if (sub != gFreshSub && !menuOpen(sub) && modeTag(player)) {
+                if (modeTag(player)) {
                     note("player {} was still hidden: own game mode back", sub + 1);
                     hideStandIn(player, false);
                 }
                 return true;
             });
-    if (worldTicks > 60 && !gAskLater.empty() && gFreshSub < 0 && !everyonePaused()) { // 3 s in: the players have spawned
+    if (worldTicks > 60 && !gAskLater.empty() && !everyonePaused()) { // 3 s in: the players have spawned
         int slot = *gAskLater.begin();
         gAskLater.erase(gAskLater.begin());
         askToJoin(client->getMinecraftGame(), slot);
@@ -1602,18 +1532,6 @@ static void pollTrigger() {
                 gFirstHasPad = inputs.contains(0) && !gamepadsOf(inputs.at(0)).empty();
             }
         }
-    }
-    if (client && gInWorld && tick % 10 == 0 && !gSettingsOpen.empty()) {
-        std::string state = std::to_string(int(client->getOptions().getSplitscreenDirection()));
-        std::set<int> withPad;
-        if (auto handler = controllerHandler()) {
-            std::lock_guard lock(*handler->mPlayerInputsLock);
-            for (auto& [id, input] : *handler->mPlayerInputs)
-                if (!gamepadsOf(input).empty()) withPad.insert(id);
-        }
-        for (auto& [sub, other] : client->getMinecraftGame().getClientInstanceMap())
-            if (other) state += fmt::format(" {}:{}:{}", int(sub), other->getControllerId(), withPad.contains(other->getControllerId()));
-        refreshSettings(state);
     }
     static std::string lastScreen; // logged so the pause check can be fixed if the game renames its screens
     if (auto top = client ? client->getTopScreenName() : std::string(); top != lastScreen) {
@@ -3838,7 +3756,7 @@ static void savePersonaDetour(void* self, void* handle) {
 // (see account::own::SlotAccount): every XUser function the game might call on it is covered there.
 static void signInController(SubClientId owner, int controller, int saved = -1) {
     if (auto c = ll::service::getClientInstance()) traceUserManager(c->getMinecraftGame());
-    // The temporary player already left (see offerPicker's Kind::LoginXbox); bring them back as themselves if this
+    // The temporary player already left (the menu's Login with Xbox); bring them back as themselves if this
     // does not end in a successful sign-in.
     auto rejoin = [owner, controller] { rejoinAs(owner, controller, int(owner)); };
     if (!account::own::gSlotSafetyReady) {
@@ -3940,93 +3858,10 @@ static void signInController(SubClientId owner, int controller, int saved = -1) 
     });
 }
 
-// The mod's menus are the game's own forms, shown on one player's part of the screen. Player buttons carry the
-// game's name tag picture. `done` gets the chosen index, or -1 when closed, on the client thread.
-// Button texts the resource pack draws specially (see its server_form.json): a square button laid over the right end
-// of the row above it (remove that player / take player 1's controller), a row that leaves room for that square,
-// and the green closing button.
-static constexpr char const* kKickButton = "[x]";
-static constexpr char const* kPadButton  = "[p]";
-static constexpr char const* kRoomForSquare = " "; // a leading space: not seen, but the UI can test for it
-// Menu texts come from resource_packs/SplitScreenUI/texts/<language>.lang, in the game's language. Fixed texts are
-// sent as markers the resource pack draws in the player's language: "[d]" Done, "[l]" Login with Xbox, "[r:t]"/"[r:s]" the layout choices,
-// "[h:..]" section titles, "[tag:..]" status tags and the titles below.
+// Menu texts come from resource_packs/SplitScreenUI/texts/<language>.lang, in the game's language.
 static std::string tr(std::string const& key, std::vector<std::string> const& params) {
     auto& i18n = getI18n();
     return i18n.get(key, params, i18n.getCurrentLanguage().get());
-}
-static constexpr char const* kTitleMenu   = "[ss:m]"; // Split screen
-static constexpr char const* kTitleWho    = "[ss:w]"; // Who is playing?
-static constexpr char const* kTitleChoose = "[ss:c]"; // Choose your player (black background, countdown)
-
-static void showMenu(
-    SubClientId                     who,
-    std::string const&              text,
-    std::vector<std::string> const& buttons,
-    std::vector<std::string> const& pictures, // per button: a texture path, or "" for none
-    std::function<void(int)>        done,
-    std::string const&              title
-) {
-    auto player = serverPlayer(who);
-    if (!player || buttons.empty() || menuOpen(int(who)))
-        return note("menu for player {} not shown (player found: {}, already open: {})", int(who) + 1, bool(player),
-                    menuOpen(int(who)));
-    gMenus[int(who)] = std::chrono::steady_clock::now();
-    ll::form::SimpleForm form(title, text);
-    for (size_t i = 0; i < buttons.size(); ++i)
-        if (i < pictures.size() && !pictures[i].empty()) form.appendButton(buttons[i], pictures[i], "path");
-        else form.appendButton(buttons[i]);
-    form.sendTo(*player, [done, sub = int(who)](Player&, int pick, ll::form::FormCancelReason reason) {
-        if (pick < 0) note("menu for player {} closed without a choice (reason {})", sub + 1, reason ? int(*reason) : -1);
-        ll::thread::ClientThreadExecutor::getDefault().execute([done, pick, sub] {
-            gMenus.erase(sub);
-            done(pick);
-        });
-    });
-}
-
-
-// Research: a menu on the screen layer every player shares (the "main" scene stack, where the toasts are) instead of
-// one player's own. The form is sent to player 1 as usual; when the game pushes its screen onto player 1's own stack,
-// the push goes to the main stack instead (SceneStack::pushScreen, hooked through the vtable).
-static std::atomic<std::chrono::steady_clock::time_point::rep> gFormToMain{0};
-static std::atomic<int>                                         gFormFlush{-1}; // -1: as the game asks
-static ll::memory::FuncPtr                                     gPushScreenOrig = nullptr;
-static void pushScreenDetour(ISceneStack* self, std::shared_ptr<AbstractScene>* scene, bool flush) {
-    using Fn  = void (*)(ISceneStack*, std::shared_ptr<AbstractScene>*, bool);
-    auto when = gFormToMain.load();
-    if (when && scene && *scene && std::chrono::steady_clock::now().time_since_epoch().count() - when < 10'000'000'000ll) {
-        auto name   = (*scene)->getScreenName();
-        auto client = ll::service::getClientInstance();
-        if (client && name.find("third_party_server_screen") != std::string::npos) {
-            ISceneStack* main = client->getMainSceneStack().get().get();
-            note("menu test: form screen pushed on stack {} goes to the main stack {} (client stack {})", (void*)self, (void*)main,
-                 (void*)client->getClientSceneStack().get().get());
-            gFormToMain = 0;
-            if (gFormFlush >= 0) flush = gFormFlush != 0;
-            if (main != self) return reinterpret_cast<Fn>(gPushScreenOrig)(main, scene, flush);
-        }
-    }
-    reinterpret_cast<Fn>(gPushScreenOrig)(self, scene, flush);
-}
-// mode 0: on player 1's own screens as usual; 1: on the shared layer; 2: on the shared layer, flushed at once
-static void testMainMenu(int mode) {
-    auto client = ll::service::getClientInstance();
-    if (!client) return;
-    if (!gPushScreenOrig) {
-        auto slot = findSlot(client->getClientSceneStack().get().get(), &ISceneStack::pushScreen, "ISceneStack::pushScreen");
-        if (!slot) return;
-        ll::memory::hook(*slot, reinterpret_cast<ll::memory::FuncPtr>(&pushScreenDetour), &gPushScreenOrig, ll::memory::HookPriority::Normal);
-        note("menu test: pushScreen hooked");
-    }
-    for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
-        if (c) note("menu test: player {} main stack {} client stack {}", int(sub) + 1, (void*)c->getMainSceneStack().get().get(), (void*)c->getClientSceneStack().get().get());
-    gMenus.erase(0);
-    gFormFlush  = mode == 2 ? 1 : -1;
-    gFormToMain = mode == 0 ? 0 : std::chrono::steady_clock::now().time_since_epoch().count();
-    showMenu(SubClientId(0), "Test menu: which controller moves this?", {"First", "Second", "Third"}, {}, [](int pick) {
-        note("menu test: picked {}", pick);
-    }, "Test");
 }
 
 // Player 1 goes back to keyboard and mouse; the controller gets a slot of its own and waits for start to be pressed,
@@ -4050,26 +3885,6 @@ static void freeFirstPad(IMinecraftGame& game, void* pad) {
     );
 }
 
-// Player pictures: P1-P4 (the same as their part of the screen) for players with a controller, else the name tag.
-static constexpr char const* kNameTag = "textures/items/name_tag";
-static constexpr char const* kXbox    = "textures/splitscreen/xbox"; // Microsoft account rows
-// The picture takes that player's own colour (the one the game gives them, e.g. on the locator bar), as the nearest of
-// 24 hues, or white when it has no colour.
-static std::string badge(int sub) {
-    int shade = 24;
-    if (auto player = serverPlayer(SubClientId(sub)))
-        if (auto level = ll::service::getLevel()) {
-            mce::Color c  = level->getPlayerColor(*player);
-            float      hi = std::max({c.r, c.g, c.b}), lo = std::min({c.r, c.g, c.b});
-            if (hi - lo > 0.15f) {
-                float h = hi == c.r ? (c.g - c.b) / (hi - lo) : hi == c.g ? 2 + (c.b - c.r) / (hi - lo) : 4 + (c.r - c.g) / (hi - lo);
-                h       = std::fmod(h / 6 + 1, 1.f);
-                shade   = int(std::lround(h * 24)) % 24;
-            }
-        }
-    return fmt::format("textures/splitscreen/p{}_{}", sub + 1, shade);
-}
-
 // A player's own colour in the game (its locator bar and map marker), 0xRRGGBB; white when it has none.
 static uint32_t playerColor(int sub) {
     if (auto player = serverPlayer(SubClientId(sub)))
@@ -4081,24 +3896,6 @@ static uint32_t playerColor(int sub) {
     return 0xFFFFFF;
 }
 
-// When the layout, the players or their controllers change, every open Split screen menu is closed and opened again
-// with what is true now. `state` sums those up; a menu opened in the last second is already up to date.
-static void refreshSettings(std::string const& state) {
-    static std::string last;
-    if (state == last) return;
-    bool first = last.empty();
-    last       = state;
-    if (first) return;
-    auto now = std::chrono::steady_clock::now();
-    for (auto [sub, opened] : std::map(gSettingsOpen)) {
-        if (now - opened < std::chrono::seconds(1)) continue;
-        auto player = serverPlayer(SubClientId(sub));
-        if (!player) continue;
-        note("settings: refreshing player {}'s menu", sub + 1);
-        if (auto packet = MinecraftPackets::createPacket(MinecraftPacketIds::ClientboundCloseScreen)) packet->sendTo(*player);
-        ll::thread::ClientThreadExecutor::getDefault().executeAfter([sub] { openSettings(sub); }, std::chrono::milliseconds(400));
-    }
-}
 
 // The pause menu's "Split screen" button: layout, and removing players.
 // Every player is in a pause menu: the world is stopped (alone, or all of them).
@@ -4110,181 +3907,8 @@ static bool everyonePaused() {
     return true;
 }
 
-// The player whose pause menu is open, else player 1.
-static int pausedPlayer() {
-    auto client = ll::service::getClientInstance();
-    if (client)
-        for (auto& [sub, other] : client->getMinecraftGame().getClientInstanceMap())
-            if (other && other->getTopScreenName().find("pause") != std::string::npos) return int(sub);
-    return 0;
-}
-
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries);
 
-static void openSettings(int who) {
-    auto client = ll::service::getClientInstance();
-    if (!client) return;
-    if (menuOpen(who)) return;
-    auto& game     = client->getMinecraftGame();
-    auto  clients  = game.getClientInstanceMap();
-    bool  vertical = int(client->getOptions().getSplitscreenDirection()) == 1;
-    // a player on a controller the mod reads gets the mod's own menu; player 1 on keyboard and mouse the form
-    if (auto it = clients.find(SubClientId(who)); it != clients.end() && it->second)
-        if (int pad = padOfController(it->second->getControllerId()); pad >= 0)
-            return openPlayersMenu(it->second->getControllerId(), pad, who, 0, -1);
-
-    std::set<int> withPad;
-    void*         firstPad = nullptr; // player 1's controller, if they have one
-    if (auto handler = controllerHandler()) {
-        std::lock_guard lock(*handler->mPlayerInputsLock);
-        for (auto& [id, input] : *handler->mPlayerInputs)
-            if (auto pads = gamepadsOf(input); !pads.empty()) {
-                withPad.insert(id);
-                if (id == 0) firstPad = pads.front();
-            }
-    }
-    enum class Act { Horizontal, Vertical, Swap, Kick, FreePad, Join, Account, Done, Nothing };
-    struct Item {
-        Act act;
-        int sub;
-    };
-    // "Layout" shows the current choice and opens a small menu to change it; section titles and tags are drawn
-    // by the resource pack
-    // "Settings": the layout as two choices, the current one marked
-    std::vector<Item>        items{{Act::Nothing, -1}, {Act::Nothing, -1}, {Act::Horizontal, -1}, {Act::Vertical, -1}};
-    std::vector<std::string> buttons{
-        "[h:Settings]", "[h:Layout]", "[r:t]", "[r:s]"
-    };
-    std::vector<std::string> pictures{
-        "",
-        "",
-        vertical ? "textures/ui/ore-styled/radio/unselected" : "textures/ui/ore-styled/radio/selected",
-        vertical ? "textures/ui/ore-styled/radio/selected" : "textures/ui/ore-styled/radio/unselected"
-    };
-    items.push_back({Act::Nothing, -1});
-    buttons.push_back("[h:Players]");
-    pictures.emplace_back();
-    auto accountOf = [&](int sub) {
-        auto it = clients.find(SubClientId(sub));
-        return it != clients.end() && it->second ? account::own::accountOfController(it->second->getControllerId()) : nullptr;
-    };
-    // a player who is playing: pick to play as them, square to remove / free controller
-    auto addPlaying = [&](int sub) {
-        auto it = clients.find(SubClientId(sub));
-        if (it == clients.end() || !it->second) return;
-        auto name       = localName(clients, sub);
-        int  controller = it->second->getControllerId();
-        auto status     = sub == 0 ? "Player 1" : withPad.contains(controller) ? "Playing" : "No controller";
-        // a square button at the end of the row: remove players 2-4, or take player 1's controller if they have one
-        bool square = sub != 0 || firstPad;
-        // picking any other player swaps controllers (an account's sign-in stays with its player, only the controller
-        // moves); a player whose controller went to someone without one leaves
-        items.push_back({Act::Swap, sub});
-        buttons.push_back(fmt::format("{}{}", square ? kRoomForSquare : "", name));
-        pictures.push_back(withPad.contains(controller) ? badge(sub) : accountOf(sub) ? kXbox : kNameTag);
-        if (sub == who) { // "You", drawn on the row above
-            items.push_back({Act::Nothing, -1});
-            buttons.push_back(square ? "[syou]" : "[you]");
-            pictures.emplace_back();
-        }
-        items.push_back({Act::Nothing, -1}); // the status tag, drawn on the row above
-        buttons.push_back(fmt::format("[{}:{}]", square ? "stag" : "tag", status));
-        pictures.emplace_back();
-        if (square) {
-            items.push_back({sub == 0 ? Act::FreePad : Act::Kick, sub});
-            buttons.push_back(sub == 0 ? kPadButton : kKickButton);
-            pictures.push_back(sub == 0 ? "textures/ui/controller_glyph" : "textures/splitscreen/cross");
-        }
-    };
-    auto addRow = [&](Act act, int value, std::string const& name) { // someone not playing: this player switches to them
-        items.push_back({act, value});
-        buttons.push_back(name);
-        pictures.push_back(act == Act::Account ? kXbox : kNameTag);
-        items.push_back({Act::Nothing, -1});
-        buttons.push_back("[tag:Not playing]");
-        pictures.emplace_back();
-    };
-    // Player 1, then the Microsoft accounts (playing, then the ones this PC remembers), then the saved local players.
-    addPlaying(0);
-    for (int sub = 1; sub <= 3; ++sub)
-        if (accountOf(sub)) addPlaying(sub);
-    if (who != 0) {
-        std::set<std::string> playing;
-        for (int sub = 1; sub <= 3; ++sub)
-            if (auto account = accountOf(sub)) playing.insert(account->gamertag);
-        auto saved = account::own::savedSlots();
-        for (int i = 0; i < int(saved.size()); ++i)
-            if (!playing.contains(saved[i].gamertag)) addRow(Act::Account, i, saved[i].gamertag);
-    }
-    for (int sub = 1; sub <= 3; ++sub) {
-        bool here = clients.contains(SubClientId(sub)) && clients.at(SubClientId(sub));
-        if (here && !accountOf(sub)) addPlaying(sub);
-        // not playing, or its place is taken by this player's own account (accounts come on top of the local players)
-        else if (who != 0 && (!here || sub == who)) addRow(Act::Join, sub, localName(clients, sub, true));
-    }
-    items.push_back({Act::Done, -1});
-    buttons.push_back("[d]");
-    pictures.emplace_back();
-
-    gSettingsOpen[who] = std::chrono::steady_clock::now();
-    showMenu(SubClientId(who), "", buttons, pictures, [items, who, firstPad](int pick) {
-        gSettingsOpen.erase(who);
-        auto client = ll::service::getClientInstance();
-        if (!client || pick < 0 || pick >= int(items.size())) return;
-        auto& game    = client->getMinecraftGame();
-        auto  clients = game.getClientInstanceMap();
-        auto  item    = items[pick];
-        auto  mine    = clients.find(SubClientId(who));
-        int   myPad   = mine != clients.end() && mine->second ? mine->second->getControllerId() : -1;
-        switch (item.act) {
-        case Act::Horizontal:
-        case Act::Vertical:
-            client->getOptions().setSplitscreenDirection(item.act == Act::Vertical ? 1 : 0);
-            return openSettings(who);
-        case Act::Swap: { // this controller plays as that player; theirs (if any) comes here
-            auto it = clients.find(SubClientId(item.sub));
-            if (item.sub == who || it == clients.end() || !it->second || myPad < 0) return;
-            auto handler = controllerHandler();
-            bool iHavePad = false, theyHavePad = false;
-            if (handler) {
-                std::lock_guard lock(*handler->mPlayerInputsLock);
-                auto&           inputs = *handler->mPlayerInputs;
-                iHavePad    = inputs.contains(myPad) && !gamepadsOf(inputs.at(myPad)).empty();
-                theyHavePad = inputs.contains(it->second->getControllerId()) && !gamepadsOf(inputs.at(it->second->getControllerId())).empty();
-            }
-            if (!iHavePad) return note("settings: player {} has no controller to take player {} with", who + 1, item.sub + 1);
-            moveController(game, myPad, it->second->getControllerId());
-            // nothing comes back to this player (the other one had no controller): it leaves instead of waiting
-            if (!theyHavePad && who != 0 && mine != clients.end() && mine->second) {
-                account::own::signOutController(myPad); // an account player gave its controller away: it leaves
-                mine->second->requestLeaveGameAsync();
-            }
-            return;
-        }
-        case Act::Kick:
-            if (auto it = clients.find(SubClientId(item.sub)); it != clients.end() && it->second) {
-                note("settings: player {} removed", item.sub + 1);
-                it->second->requestLeaveGameAsync();
-            }
-            return;
-        case Act::FreePad: // player 1 goes back to keyboard and mouse; the controller waits for start to be pressed
-            if (firstPad) {
-                freeFirstPad(game, firstPad);
-            }
-            return;
-        case Act::Join:
-            if (who > 0 && myPad >= 0) {
-                account::own::signOutController(myPad); // a local player now
-                rejoinAs(SubClientId(who), myPad, item.sub, 0);
-            }
-            return;
-        case Act::Account:
-            if (who > 0 && myPad >= 0) signInController(SubClientId(who), myPad, item.sub);
-            return;
-        default: return;
-        }
-    }, kTitleMenu);
-}
 
 static void joinAs(IMinecraftGame& game, int controllerId, int sub) {
     {   // a signed-in controller's player is shown as its account; any other player keeps the game's local name
@@ -4294,7 +3918,6 @@ static void joinAs(IMinecraftGame& game, int controllerId, int sub) {
     }
     allowJoinFor(game, controllerId); // the game only lets the controller it last allowed join (a signed-out one too)
     gWantedSub = sub;
-    gNoMenuFor.insert(sub);
     note("picker: controller {} joins as saved player {}", controllerId, sub);
     tOurJoin = true;
     game.addSubClientInstanceAndAssociateToUser(controllerId);
@@ -4339,217 +3962,8 @@ static void* firstPlayerPad() {
     return pads.empty() ? nullptr : pads.front();
 }
 
-// "Choose your player" closes by itself 10 s after it appears on that player's screen (it can arrive a few seconds
-// after it was sent); nobody joins then and the stand-in leaves.
-static void watchChoice(SubClientId owner, std::chrono::steady_clock::time_point sent, std::chrono::steady_clock::time_point seen) {
-    auto it = gMenus.find(int(owner));
-    if (it == gMenus.end() || it->second != sent) return; // answered
-    auto now    = std::chrono::steady_clock::now();
-    auto client = ll::service::getClientInstance();
-    if (!client) return;
-    auto clients = client->getMinecraftGame().getClientInstanceMap();
-    auto c       = clients.find(owner);
-    if (c == clients.end() || !c->second) return;
-    if (seen == std::chrono::steady_clock::time_point{} && c->second->getTopScreenName().find("third_party_server_screen") != std::string::npos)
-        seen = now;
-    if (seen != std::chrono::steady_clock::time_point{} && now - seen >= std::chrono::seconds(10)) {
-        gMenus.erase(it);
-        note("picker: nobody chosen for player {} in 10 s", int(owner) + 1);
-        quietFor(std::chrono::seconds(30));
-        if (auto player = serverPlayer(owner)) hideStandIn(*player, false); // its saved game mode stays its own
-        c->second->requestLeaveGameAsync();
-        return;
-    }
-    ll::thread::ClientThreadExecutor::getDefault().executeAfter([=] { watchChoice(owner, sent, seen); },
-                                                                std::chrono::milliseconds(200));
-}
 
-// Show the menu on player `owner`'s screen. `fresh`: the player just joined (rather than picking up a controller).
-static void offerPicker(SubClientId owner, bool fresh) {
-    auto client = ll::service::getClientInstance();
-    if (!client) return;
-    auto& game    = client->getMinecraftGame();
-    auto  clients = game.getClientInstanceMap();
-    if (!clients.contains(owner) || !clients.at(owner)) return;
-    int controller = clients.at(owner)->getControllerId();
-    bool const signedIn = account::own::controllerSignedIn(controller); // this player is its controller's account
 
-    std::set<int> withPad;
-    if (auto handler = controllerHandler()) {
-        std::lock_guard lock(*handler->mPlayerInputsLock);
-        for (auto& [id, input] : *handler->mPlayerInputs)
-            if (!gamepadsOf(input).empty()) withPad.insert(id);
-    }
-    enum class Kind { Keep, TakeOver, Offline, NewPlayer, LoginXbox, Account };
-    struct Choice {
-        Kind        kind;
-        int         value; // controller id (TakeOver) or sub id (Offline)
-        SubClientId sub;
-    };
-    // One button per player in player order (player 1 first): this controller's own player, players without a
-    // controller, and saved players who are not playing.
-    std::vector<Choice> choices{{Kind::Keep, 0, owner}};
-    for (auto& [sub, other] : clients)
-        if (sub != owner && other && !withPad.contains(other->getControllerId()) && !signedIn
-            && !account::own::controllerSignedIn(other->getControllerId())) // accounts are not taken over (see openSettings)
-            choices.push_back({Kind::TakeOver, other->getControllerId(), sub});
-    for (int sub = 1; sub <= 3; ++sub)
-        if (!clients.contains(SubClientId(sub)) || (signedIn && SubClientId(sub) == owner)) choices.push_back({Kind::Offline, sub, SubClientId(sub)});
-    std::stable_sort(choices.begin(), choices.end(), [](Choice const& a, Choice const& b) { return a.sub < b.sub; });
-    std::vector<std::string> buttons;
-    std::vector<std::string> pictures;
-    std::vector<int>         toChoice; // form button -> choice; -1 for the status tags drawn on the row above
-    for (int i = 0; i < int(choices.size()); ++i) {
-        auto& c       = choices[i];
-        bool  hasPad = c.kind == Kind::Keep && !fresh; // only this controller's own player has one in this list
-        buttons.push_back(localName(clients, int(c.sub), c.kind == Kind::Offline));
-        pictures.push_back(hasPad ? badge(int(c.sub)) : kNameTag);
-        toChoice.push_back(i);
-        // the stand-in of a new controller is not really playing yet
-        buttons.push_back(c.kind == Kind::Offline || (c.kind == Kind::Keep && fresh) ? "[tag:Not playing]"
-                          : c.kind == Kind::TakeOver                                 ? "[tag:No controller]"
-                                                                                     : "[tag:Playing]");
-        pictures.emplace_back();
-        toChoice.push_back(-1);
-    }
-    if (!fresh && clients.size() < 4) {
-        toChoice.push_back(int(choices.size()));
-        choices.push_back({Kind::NewPlayer, 0, owner});
-        buttons.push_back(tr("splitscreen.newPlayer"));
-        pictures.emplace_back();
-    }
-    // The Microsoft accounts this PC remembers (not playing now), right after "Login with Xbox", then the local players.
-    {
-        std::set<std::string> playing;
-        for (auto& [sub, c] : clients)
-            if (c)
-                if (auto account = account::own::accountOfController(c->getControllerId())) playing.insert(account->gamertag);
-        auto saved = account::own::savedSlots();
-        for (int i = int(saved.size()) - 1; i >= 0; --i) // inserted at the top, so the latest ends up first
-            if (!playing.contains(saved[i].gamertag)) {
-                toChoice.insert(toChoice.begin(), {int(choices.size()), -1});
-                choices.push_back({Kind::Account, i, owner});
-                buttons.insert(buttons.begin(), {saved[i].gamertag, "[tag:Not playing]"});
-                pictures.insert(pictures.begin(), {kXbox, ""});
-            }
-    }
-    // "Login with Xbox": first in the list, names this controller's player after a Microsoft account's gamertag.
-    toChoice.insert(toChoice.begin(), int(choices.size()));
-    choices.push_back({Kind::LoginXbox, 0, owner});
-    buttons.insert(buttons.begin(), "[l]"); // drawn as a green button with the translated text, no picture
-    pictures.insert(pictures.begin(), "");
-    int const keep = int(std::find_if(choices.begin(), choices.end(), [](Choice const& c) { return c.kind == Kind::Keep; })
-                         - choices.begin());
-    if (choices.size() < 2) return;
-    note("picker: menu for player {} ({} choices)", int(owner) + 1, choices.size());
-    showMenu(owner, tr("splitscreen.picker.body"), buttons, pictures, [=](int pick) {
-        pick            = pick >= 0 && pick < int(toChoice.size()) ? toChoice[pick] : -1;
-        bool loginXbox = pick >= 0 && pick < int(choices.size()) && (choices[pick].kind == Kind::LoginXbox || choices[pick].kind == Kind::Account);
-        auto client     = ll::service::getClientInstance();
-        if (loginXbox) {
-            // the temporary player leaves right away; signInController() brings them back once signed in (or as
-            // themselves again, if the sign-in is cancelled or fails)
-            quietFor(std::chrono::seconds(30));
-            if (client) {
-                auto clients2 = client->getMinecraftGame().getClientInstanceMap();
-                if (clients2.contains(owner)) clients2.at(owner)->requestLeaveGameAsync();
-            }
-        } else if (fresh) {
-            if (pick == keep || pick < 0 || pick >= int(choices.size())) { // kept: the stand-in is the chosen player
-                if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
-                if (auto c = ll::service::getClientInstance())
-                quietFor(std::chrono::seconds(10)); // its skin line can still come
-            } else { // the stand-in leaves (with its own game mode back) and the chosen player comes in quietly
-                if (auto player = serverPlayer(owner)) hideStandIn(*player, false);
-                quietFor(std::chrono::seconds(30));
-            }
-        }
-        if (!client || pick == keep || pick < 0 || pick >= int(choices.size())) return; // closed, or kept
-        auto& game   = client->getMinecraftGame();
-        auto& choice = choices[pick];
-        if (signedIn && choice.kind != Kind::LoginXbox && choice.kind != Kind::Account) {
-            account::own::signOutController(controller);
-            note("picker: controller {} signs out of its account", controller);
-            if (choice.kind == Kind::Offline && choice.value == int(owner)) return rejoinAs(owner, controller, int(owner));
-        }
-        switch (choice.kind) {
-        case Kind::TakeOver:
-            moveController(game, controller, choice.value);
-            if (fresh) { // the player made for this controller is not needed any more
-                auto now = game.getClientInstanceMap();
-                if (now.contains(owner)) now.at(owner)->requestLeaveGameAsync();
-            }
-            break;
-        case Kind::Offline:
-            if (fresh) rejoinAs(owner, controller, choice.value);
-            else {
-                // keep the current player (it waits for a controller) and give this one a slot of its own first
-                note("picker: playing saved player {} needs the controller in a slot of its own", choice.value);
-                if (auto device = [&]() -> void* {
-                        auto handler = controllerHandler();
-                        if (!handler) return nullptr;
-                        std::lock_guard lock(*handler->mPlayerInputsLock);
-                        auto&           inputs = *handler->mPlayerInputs;
-                        auto            pads   = inputs.contains(controller) ? gamepadsOf(inputs.at(controller)) : std::vector<void*>{};
-                        return pads.empty() ? nullptr : pads.front();
-                    }()) {
-                    gWantedSub = choice.value;
-                    gNoMenuFor.insert(choice.value);
-                    newPlayerFor(game, controller, device);
-                    ll::thread::ClientThreadExecutor::getDefault().executeAfter(
-                        [device] {
-                            int slot = slotOfDevice(device);
-                            if (auto c = ll::service::getClientInstance(); c && slot >= 0) {
-                                tOurJoin = true;
-                                c->getMinecraftGame().addSubClientInstanceAndAssociateToUser(slot);
-                                tOurJoin = false;
-                            }
-                            gWantedSub = -1;
-                        },
-                        std::chrono::milliseconds(500)
-                    );
-                }
-            }
-            break;
-        case Kind::NewPlayer: {
-            auto handler = controllerHandler();
-            void* device = nullptr;
-            if (handler) {
-                std::lock_guard lock(*handler->mPlayerInputsLock);
-                auto&           inputs = *handler->mPlayerInputs;
-                if (inputs.contains(controller) && !gamepadsOf(inputs.at(controller)).empty())
-                    device = gamepadsOf(inputs.at(controller)).front();
-            }
-            if (device) newPlayerFor(game, controller, device);
-            break;
-        }
-        case Kind::LoginXbox: signInController(owner, controller); break;
-        case Kind::Account: signInController(owner, controller, choice.value); break; // no window: its saved sign-in
-        default: break;
-        }
-    }, fresh ? kTitleChoose : kTitleWho);
-    if (fresh && gMenus.contains(int(owner))) watchChoice(owner, gMenus.at(int(owner)), {});
-}
-
-// A new controller joins at once as the first free saved player, and its own part of the screen (black, see the
-// resource pack's server_form.json) asks who is playing; picking someone else swaps that player in.
-static void startJoin(IMinecraftGame& game, int slot) {
-    auto clients = game.getClientInstanceMap();
-    // A controller that played as an account is asked again, like a new one: its account is first in the list of
-    // remembered accounts ("Choose your player"), so it signs out here and signs in again from there.
-    if (account::own::controllerSignedIn(slot)) {
-        account::own::signOutController(slot);
-        note("picker: controller {} played as an account: it is asked again", slot);
-    }
-    int  sub     = 1;
-    while (sub <= 3 && clients.contains(SubClientId(sub))) ++sub;
-    if (sub > 3) return;
-    gFreshSub  = sub;
-    gFreshSlot = slot;
-    gFreshAt   = std::chrono::steady_clock::now();
-    quietFor(std::chrono::seconds(30));
-    joinFresh(game, slot, sub);
-}
 
 // Controller `slot` joins as saved player `sub`.
 static void joinFresh(IMinecraftGame& game, int slot, int sub) {
@@ -4847,8 +4261,8 @@ static void runPick(int controller, int pad, int who, MenuItem item, MenuAct act
     }
 }
 
-// A controller asks to join (Start on the game's join prompt): its own menu asks who it plays as, or, for a controller
-// the mod cannot read itself, it joins at once as a stand-in that asks (startJoin).
+// A controller asks to join (Start on the game's join prompt): its own menu asks who it plays as. A controller the mod
+// cannot read (not a GameInput gamepad) cannot move a menu, so it does not join.
 static void askToJoin(IMinecraftGame& game, int controller) {
     if (int pad = padOfController(controller); pad >= 0) {
         if (auto it = gJoiningPad.find(pad); it != gJoiningPad.end()) {
@@ -4858,7 +4272,7 @@ static void askToJoin(IMinecraftGame& game, int controller) {
         }
         return openPlayersMenu(controller, pad, -1, 0, -1);
     }
-    startJoin(game, controller);
+    note("menu: controller {} is not one the mod can read: no menu", controller);
 }
 
 // Home: the menu of the player on that controller; on a controller that is not playing, the join menu (as Start).
@@ -4882,28 +4296,7 @@ static void joinRequestDetour(void* self, int controllerId) {
         gAskLater.insert(controllerId);
         return;
     }
-    if (gFreshSub >= 0) return; // someone is joining already
-    // a player cannot join a stopped world (the game hangs): the menu opens over the pause menu and closes it before
-    // joining; a controller the mod cannot read joins once the world runs again
-    if (everyonePaused() && padOfController(controllerId) < 0) {
-        note("controller {} asked to join while the world is paused: joining when it runs again", controllerId);
-        gAskLater.insert(controllerId);
-        return;
-    }
-    gFreshRetried = false; // a new start: one retry again if the game drops the player
     askToJoin(*static_cast<IMinecraftGame*>(self), controllerId);
-}
-
-// A controller was connected: offer the menu to the player that got it.
-static void onControllerConnected(void* device) {
-    auto client = ll::service::getClientInstance();
-    int  slot   = slotOfDevice(device); // also proves the device is still in the game's table
-    if (!client || !ll::service::getLevel() || slot < 0) return;
-    auto& game    = client->getMinecraftGame();
-    auto  clients = game.getClientInstanceMap();
-    for (auto& [sub, other] : clients)
-        if (other && other->getControllerId() == slot && sub != SubClientId::PrimaryClient) return offerPicker(sub, false);
-    // no player yet: pressing start on it opens the menu (see joinRequestDetour)
 }
 
 static void deviceCallbackDetour(uint64_t token, void* context, void* device, uint64_t time, uint32_t now, uint32_t before) {
@@ -4952,13 +4345,7 @@ static void deviceCallbackDetour(uint64_t token, void* context, void* device, ui
         if (lentTo && *lentTo == user) *lentTo = nullptr;
         if (hiddenFirst && !*hiddenFirst) *hiddenFirst = user;
     }
-    if (connecting && !chosen) {
-        gLastConnect = {token, time, context};
-        ll::thread::ClientThreadExecutor::getDefault().executeAfter(
-            [device] { onControllerConnected(device); },
-            std::chrono::milliseconds(500)
-        );
-    }
+    if (connecting && !chosen) gLastConnect = {token, time, context};
 }
 
 // Experiment: sign in a second Xbox account (the Windows picker), then connect the free controller again as that
