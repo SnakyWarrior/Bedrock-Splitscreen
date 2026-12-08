@@ -54,6 +54,8 @@
 #include "mc/world/level/storage/db_helpers/Category.h"
 #include "mc/world/level/storage/LevelStorage.h"
 #include "mc/client/game/ClientInstance.h"
+#include "mc/client/options/IOptionRegistry.h"
+#include "mc/options/option_types/OptionID.h"
 #include "mc/certificates/identity/PlayerAuthenticationType.h"
 #include "mc/certificates/identity/RawGameServerToken.h"
 #include "mc/client/game/ClientInstanceArguments.h"
@@ -426,9 +428,18 @@ static std::atomic<int>   gVvMaxPlayers{4}; // "vvmax N": up to how many players
 // bgfx has 256 views. VV takes ~60 per player screen with reflections, bloom and upscaling off, ~120 with them on, and
 // 3 players already lay out 4 screens. So 3+ players keep VV only if 4 screens of the last measurement fit.
 static std::atomic<int>   gViewsPerScreen{128}; // highest bgfx view id + 1 over the screens, from the last 5 s with VV kept
+static std::atomic<int>   gViewsNoRefl{60};     // the same, measured while reflections were off
 static std::atomic<bool>  gVvKept{true};        // the count site's last answer kept VV (else the views measured are non-VV)
+// Reflections cost ~60 views per screen, so 3+ players get them turned off in the renderer (the option keeps its value).
+// The game pushes each graphics option into a renderer-settings object; reflections go through its vtable slot +0x88.
+static ll::memory::FuncPtr gReflSetOrig;
+static std::atomic<void*> gReflObj{nullptr};
+static std::atomic<int>   gReflWanted{-1};      // the option's value, as the game last pushed it
+static std::atomic<bool>  gReflForced{false};   // the renderer has reflections off because of 3+ players
+static bool gReflOrig() { return gReflSetOrig && gReflObj; } // reflections can be forced off
 static bool vvFits(int n) { // "vvmax 5" or more skips the fit check (testing)
-    return n <= gVvMaxPlayers && (n <= 2 || gVvMaxPlayers > 4 || gViewsPerScreen * 4 <= 252);
+    int perScreen = gReflOrig() ? gViewsNoRefl.load() : gViewsPerScreen.load();
+    return n <= gVvMaxPlayers && (n <= 2 || gVvMaxPlayers > 4 || perScreen * 4 <= 256);
 }
 static bool splitActiveDetour(void* self) {
     auto orig = reinterpret_cast<bool (*)(void*)>(gCfg["isSplitScreenActive"].origin)(self);
@@ -439,6 +450,45 @@ static bool splitActiveDetour(void* self) {
     if (seen.insert({rva, orig}).second) note("vv: isSplitScreenActive called from {:X}: game said {}", rva, orig);
     // the VV settings stay unlocked up to gVvMaxPlayers
     return gVvSites.contains(rva) && vvFits(gSplitCount) ? false : orig;
+}
+static void reflSetDetour(void* obj, int value) {
+    gReflObj = obj, gReflWanted = value;
+    reinterpret_cast<void (*)(void*, int)>(gReflSetOrig)(obj, gReflForced ? 0 : value);
+}
+// client thread: turns the renderer's reflections off for 3+ players and back to the option's value below that
+static void applyReflections(int players) {
+    bool force = players >= 3;
+    if (!gReflOrig() || gReflWanted < 0 || force == gReflForced) return;
+    gReflForced = force;
+    note("vv: reflections {} for {} players", force ? "off" : "back on", players);
+    reinterpret_cast<void (*)(void*, int)>(gReflSetOrig)(gReflObj, force ? 0 : gReflWanted.load());
+}
+// 895850 (this = the game) pushes the graphics options into the renderer settings: the client from game+0x18's
+// vtable +0x20 (a shared_ptr), its +0x1A40. Hook that object's reflections setter the first time.
+static ll::memory::FuncPtr gPushGfxOrig;
+static void pushGfxDetour(char* game) {
+    if (!gReflSetOrig && game && *reinterpret_cast<void**>(game + 0x260)) {
+        std::shared_ptr<char> client;
+        auto                  owner = game + 0x18;
+        (*reinterpret_cast<void (***)(void*, std::shared_ptr<char>*)>(owner))[0x20 / 8](owner, &client);
+        auto settings = client ? *reinterpret_cast<char**>(client.get() + 0x1A40) : nullptr;
+        if (settings) {
+            auto fn = (*reinterpret_cast<uintptr_t**>(settings))[0x88 / 8];
+            note("vv: reflections setter {:X}", fn - gameBase());
+            ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(fn), reinterpret_cast<ll::memory::FuncPtr>(&reflSetDetour),
+                             &gReflSetOrig, ll::memory::HookPriority::Normal);
+        }
+    }
+    reinterpret_cast<void (*)(char*)>(gPushGfxOrig)(game);
+}
+// the graphics mode the game uses now (option 703: 0 simple, 1 fancy, 2 VV): the end of the option's override chain
+// (Option -> impl at +8 -> override source at +0x238), its value at +0x18, as the game reads it at 895F49
+static int graphicsMode() {
+    auto client = ll::service::getClientInstance();
+    if (!client) return -1;
+    auto o = reinterpret_cast<char*>(client->getOptions().get(static_cast<OptionID>(0x2BF)).get());
+    for (char* next; (next = *reinterpret_cast<char**>(*reinterpret_cast<char**>(o + 8) + 0x238));) o = next;
+    return *reinterpret_cast<int*>(o + 0x18);
 }
 template <int Which>
 static int splitCountDetour(void* self) {
@@ -453,8 +503,13 @@ static int splitCountDetour(void* self) {
     if (seen.insert({rva, orig}).second) note("vv: {} called from {:X}: game said {}", names[Which], rva, orig);
     // above gVvMaxPlayers let the game drop VV as usual
     if (!gVvCountSites.contains(rva)) return orig;
-    gVvKept = orig <= 1 || vvFits(orig);
-    return vvFits(orig) ? 1 : orig;
+    applyReflections(orig);
+    // with "one screen" the game turns VV on if it is the preferred mode, so say it only to keep VV that is on now
+    int  mode = graphicsMode();
+    bool keep = orig > 1 && mode == 2 && vvFits(orig);
+    note("vv: {} players, graphics mode {}: {}", orig, mode, keep ? "VV kept" : "the game decides");
+    gVvKept   = orig <= 1 || keep;
+    return keep ? 1 : orig;
 }
 // which player views declare their render passes, and with which number (PlayerRenderView::_declarePasses, rva 6BFBBF0)
 static ll::memory::FuncPtr gDeclareOrig;
@@ -947,8 +1002,11 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameR
         for (auto& [k, c] : gVvCalls) line += fmt::format(" | {}: {}", k, c);
         gVvCalls.clear();
         int maxView = gMaxViewId.exchange(0), n = gSplitCount;
+        if (maxView && gVvKept && (gReflForced || gReflWanted == 0))
+            gViewsNoRefl = (maxView + 1) / (n >= 3 ? 4 : std::max(n, 1));
         if (maxView && gVvKept) gViewsPerScreen = (maxView + 1) / (n >= 3 ? 4 : std::max(n, 1));
-        note("vv: frames per renderer in 5 s (max bgfx view {}, {} per screen):{}", maxView, gViewsPerScreen.load(), line);
+        note("vv: frames per renderer in 5 s (max bgfx view {}, {} per screen, {} without reflections):{}", maxView,
+             gViewsPerScreen.load(), gViewsNoRefl.load(), line);
         gRenderCalls.clear();
         gDeclared.clear();
     }
@@ -1015,6 +1073,21 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "viewnames") gViewNames = 2;
     if (cmd == "joinas") joinAs(game, arg, arg); // test: controller `arg` joins as split-screen player `arg` without the menu
     if (cmd == "vvmax") note("vvmax: {}", gVvMaxPlayers = arg);
+    if (cmd == "gfxdump") { // research: the client's graphics-settings object (client+0x1A40) and its vtable
+        auto inGame = [](uintptr_t v) { return v > gameBase() && v < gameBase() + 0x20000000; };
+        auto cl     = ll::service::getClientInstance();
+        auto c      = cl ? reinterpret_cast<char*>(&*cl) : nullptr;
+        if (!c) return note("gfxdump: no client");
+        auto vc = *reinterpret_cast<uintptr_t**>(c);
+        auto g  = *reinterpret_cast<char**>(c + 0x1A40);
+        note("gfxdump: client vt {:X} slot d8 {:X}; +1A40 = {}", uintptr_t(vc) - gameBase(), vc[0xd8 / 8] - gameBase(), (void*)g);
+        if (!g || IsBadReadPtr(g, 8)) return note("gfxdump: +1A40 unreadable");
+        auto v = *reinterpret_cast<uintptr_t**>(g);
+        if (!inGame(uintptr_t(v))) return note("gfxdump: +1A40 has no game vtable ({})", (void*)v);
+        std::string line;
+        for (int i = 0; i <= 0x98 / 8; ++i) line += fmt::format(" {:X}:{:X}", i * 8, v[i] - gameBase());
+        note("gfxdump: settings vt {:X}:{}", uintptr_t(v) - gameBase(), line);
+    }
     if (cmd == "fpswap") note("fpswap: {}", gFpSwap = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
@@ -1565,6 +1638,7 @@ static void pollTrigger() {
     f9WasDown = f9;
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
+        applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
         // a controller whose player is in the world is not joining any more (Start asks again once it is free)
         for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
             if (c && !gJoiningPad.empty()) gJoiningPad.erase(padOfController(c->getControllerId()));
@@ -5213,6 +5287,8 @@ bool MyMod::enable() {
     patchVvAll(true); // VV for every split-screen player
     patchBgfxDynamicTextures();
     patchBgfxSingleThreaded();
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x895850), reinterpret_cast<ll::memory::FuncPtr>(&pushGfxDetour),
+                     &gPushGfxOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xE9011C0), reinterpret_cast<ll::memory::FuncPtr>(&passBeginDetour),
                      &gPassBeginOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC75430), reinterpret_cast<ll::memory::FuncPtr>(&setViewNameDetour),
