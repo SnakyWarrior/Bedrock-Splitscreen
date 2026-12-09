@@ -414,6 +414,7 @@ static std::atomic<int>   gNorm3{1};
 static void armGuiWatch(uintptr_t addr);
 static uintptr_t gGuiWatch = 0;
 static std::atomic<int>   gVp3{7};
+static std::atomic<int>   gCtxGui{1}; // "ctxgui 0|1" (see frameDetour)
 static std::atomic<int>   gFix3{5}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
 static std::atomic<int>   gVpi3{0};
@@ -1183,6 +1184,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
     if (cmd == "vp3") note("vp3: {}", gVp3 = arg);
     if (cmd == "fix3") note("fix3: {}", gFix3 = arg);
+    if (cmd == "ctxgui") note("ctxgui: {}", gCtxGui = arg);
     if (cmd == "watchgui") {
         uintptr_t addr = 0;
         if (arg > 0)
@@ -1725,6 +1727,31 @@ static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* sa
     if (seen.insert(line).second) note("{}", line);
 }
 
+// Each player's frame (4E0B490, found with a data breakpoint and Ghidra) shares one render context: +0x74 holds the
+// player being drawn, +0xA0 a GuiData that is always player 1's. Its pixel size sets the hand camera's aspect (4E0F610)
+// and a full-screen pass (53BF9C0), so players 2 and 3 were drawn with player 1's size. Point it at the drawn player's.
+static std::atomic<void*>  gGuiBySub[4]{};   // each player's GuiData, kept by the client thread
+static ll::memory::FuncPtr gFrameOriginal = nullptr;
+static uintptr_t frameDetour(Args8 a, Args8 ctx, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    auto call = [&] { return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gFrameOriginal)(a, ctx, c, d, e, f, g, h); };
+    if (!gCtxGui || !ctx) return call();
+    auto  slot = reinterpret_cast<void**>(ctx + 0xA0);
+    int   who  = *reinterpret_cast<uint8_t*>(ctx + 0x74);
+    void* own  = who < 4 ? gGuiBySub[who].load() : nullptr;
+    { // research: once per player
+        static std::set<int> seen;
+        static std::mutex    m;
+        std::lock_guard      lock(m);
+        if (seen.insert(who).second) note("frame: player {} context gui {} own {}", who + 1, *slot, own);
+    }
+    if (!own || *slot == own) return call();
+    void* was = *slot;
+    *slot     = own;
+    auto r    = call();
+    *slot     = was;
+    return r;
+}
+
 static void pollTrigger() {
     gHeartbeat = nowMs();
     if (!gClientThreadId) {
@@ -1831,6 +1858,9 @@ static void pollTrigger() {
                              MAKELPARAM(rc.right - rc.left - less, rc.bottom - rc.top));
             } else gNudgeWindow = 0;
         }
+        for (int i = 0; i < 4; ++i) gGuiBySub[i] = nullptr;
+        for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+            if (c && int(sub) >= 0 && int(sub) < 4) gGuiBySub[int(sub)] = c->getGuiData().get();
         // when the number of players changes, every player's interface size is worked out again: with three players
         // player 1 keeps the same half as with two, so the game would not recalculate it (see GuiScaleHook)
         if (static int lastCount = 0; gSplitCount != lastCount) {
@@ -4975,6 +5005,9 @@ bool MyMod::enable() {
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x65AAA00), fn(&sizeDetour), &gSizeOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("sizing hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4E0B490), fn(&frameDetour), &gFrameOriginal,
+                             ll::memory::HookPriority::Normal) == 0)
+            note("frame hooked");
     }
     if (auto slot = findSlot(static_cast<IClientInstance*>(client.as_ptr()), &IClientInstance::getNormalizedViewportSize,
                              "getNormalizedViewportSize")) {
