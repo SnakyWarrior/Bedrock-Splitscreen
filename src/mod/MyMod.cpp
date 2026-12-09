@@ -412,6 +412,7 @@ static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1};
 static std::atomic<int>   gVp3{7};
+static std::atomic<int>   gVpp3{15};
 static std::atomic<int>   gVpi3{0};
 static std::atomic<int>   gSsd3{0}; // research "ssd3 N" (see pollTrigger)
 static bool              gSsdDone = false; // research "vpi3 0|1" (see setViewportDetour) // research "vp3 mask" (see viewportDetour) // research "norm3 N" (see normSizeDetour)
@@ -1178,6 +1179,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "guiscale3") note("guiscale3: {}", gGuiScale3 = arg);
     if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
     if (cmd == "vp3") note("vp3: {}", gVp3 = arg);
+    if (cmd == "vpp3") note("vpp3: {}", gVpp3 = arg);
     if (cmd == "vpi3") note("vpi3: {}", gVpi3 = arg);
     if (cmd == "ssd3") gSsdDone = false, note("ssd3: {}", gSsd3 = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
@@ -1612,6 +1614,7 @@ static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint6
         auto from = uintptr_t(_ReturnAddress()) - gameBase();
         int  bit  = from == 0x65AAABA ? 1 : from == 0xE9A3B9 ? 2 : 4;
         if (!(gVp3 & bit)) return out;
+        if (bit == 1 && !(gVpp3 & (1 << (int(id) & 3)))) return out; // research "vpp3 mask": players (bit 0 = player 1) at the sizing step
     }
     gDirection = direction;
     // which player is which, from the game's quarter: top-left, top-right, bottom-left
