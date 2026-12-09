@@ -1573,6 +1573,13 @@ static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint6
     else if (vertical) *out = {0.5f, slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f};
     else *out = {slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f, 0.5f};
     gRects[int(id) & 3] = *out;
+    { // research: each player's part and who asks for it, once
+        static std::set<std::string> seen;
+        static std::mutex            m;
+        auto line = fmt::format("viewport: player {} from {:X}: {} {} {} {}", int(id) + 1, uintptr_t(_ReturnAddress()) - gameBase(), out->x, out->y, out->width, out->height);
+        std::lock_guard lock(m);
+        if (seen.insert(line).second) note("{}", line);
+    }
     return out;
 }
 
@@ -1586,8 +1593,9 @@ static std::atomic<ll::memory::FuncPtr> gNormSizeOriginal = nullptr;
 static Size2* normSizeDetour(IClientInstance* self, Size2* out) {
     reinterpret_cast<Size2* (*)(IClientInstance*, Size2*)>(gNormSizeOriginal.load())(self, out);
     if (!gThree || !gLayout3) return out;
-    auto rect = gRects[int(self->getClientSubId()) & 3];
-    if (rect.width > 0) *out = gDirection == 1 ? Size2{rect.width, 1} : Size2{1, rect.height};
+    // every part is half the window across the split axis: player 1's half, the others' quarters (their HUD was laid
+    // out at half their width when they kept the game's 0.5 x 0.5)
+    *out = gDirection == 1 ? Size2{0.5f, 1} : Size2{1, 0.5f};
     return out;
 }
 
