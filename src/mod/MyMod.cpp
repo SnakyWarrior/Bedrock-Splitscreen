@@ -412,6 +412,7 @@ static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1};
 static std::atomic<int>   gVp3{7};
+static std::atomic<int>   gFix3{3}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
 static std::atomic<int>   gVpi3{0};
 static std::atomic<int>   gSsd3{0}; // research "ssd3 N" (see pollTrigger)
@@ -1179,6 +1180,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "guiscale3") note("guiscale3: {}", gGuiScale3 = arg);
     if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
     if (cmd == "vp3") note("vp3: {}", gVp3 = arg);
+    if (cmd == "fix3") note("fix3: {}", gFix3 = arg);
     if (cmd == "vpp3") note("vpp3: {}", gVpp3 = arg);
     if (cmd == "vpi3") note("vpi3: {}", gVpi3 = arg);
     if (cmd == "ssd3") gSsdDone = false, note("ssd3: {}", gSsd3 = arg);
@@ -1600,6 +1602,7 @@ using ViewportFn = ViewRect* (*)(void*, ViewRect*, SubClientId, uint64_t, int);
 static std::atomic<ll::memory::FuncPtr> gViewportOriginal = nullptr; // read on the render thread
 static ViewRect                         gRects[4]{};                // each player's part with three players
 
+static thread_local bool gGameRects = false;
 static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint64_t count, int direction) {
     reinterpret_cast<ViewportFn>(gViewportOriginal.load())(self, out, id, count, direction);
     { // research: every caller with its count, once
@@ -1610,6 +1613,8 @@ static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint6
         if (seen.insert(line).second) note("{}", line);
     }
     if (count != 3 || !gLayout3) return out;
+    gDirection = direction;
+    if (gGameRects) return out; // the game's own sizing runs with its quarters (see sizeDetour)
     { // research "vp3 mask": which callers get the new layout (1 the per-player sizing 65AAABA, 2 E9A3B9, 4 the rest)
         auto from = uintptr_t(_ReturnAddress()) - gameBase();
         int  bit  = from == 0x65AAABA ? 1 : from == 0xE9A3B9 ? 2 : 4;
@@ -1657,6 +1662,39 @@ static Size2* normSizeDetour(IClientInstance* self, Size2* out) {
     default: *out = gDirection == 1 ? Size2{0.5f, 1} : Size2{1, 0.5f};
     }
     return out;
+}
+
+// The game's per-player sizing (65AAA00, found with Ghidra: interface size, screen size data, viewport, screens).
+// Given player 1's half, it left the HUD of players 2 and 3 at half their part (and none for a player in the bottom
+// right quarter); something it shares between players follows player 1. So it runs with the game's quarters, and
+// afterwards each player's viewport and screen size data are moved to the three-player layout.
+static ll::memory::FuncPtr gSizeOriginal = nullptr;
+static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* safe) {
+    bool fix = gFix3 && gSplitCount == 3 && gLayout3;
+    gGameRects = fix;
+    reinterpret_cast<void (*)(IClientInstance*, Vec2 const*, Vec2 const*)>(gSizeOriginal)(self, screen, safe);
+    gGameRects = false;
+    if (!fix) return;
+    auto  info = self->getViewportInfo();
+    float W = screen->x, H = screen->y;
+    // which quarter the game gave: top-left, top-right, bottom-left
+    int   slot = info.offset->y >= H * 0.25f ? 2 : info.offset->x >= W * 0.25f ? 1 : 0;
+    bool  vertical = gDirection == 1;
+    ViewRect r = slot == 0   ? (vertical ? ViewRect{0, 0, 0.5f, 1} : ViewRect{0, 0, 1, 0.5f})
+               : vertical    ? ViewRect{0.5f, slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f}
+                             : ViewRect{slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f, 0.5f};
+    info.size->x = W * r.width, info.size->y = H * r.height;
+    info.offset->x = W * r.x, info.offset->y = H * r.y;
+    self->setViewportInfo(info);
+    if (gFix3 & 2)
+        if (auto gui = self->getGuiData().get()) {
+            float scale = gui->mGuiScale > 0 ? float(gui->mGuiScale) : 1.f;
+            float d[6]{W, H, info.size->x, info.size->y, info.size->x / scale, info.size->y / scale};
+            reinterpret_cast<void (*)(void*, float const*)>(gameBase() + 0xE96F30)(gui, d);
+        }
+    static std::set<std::string> seen;
+    auto line = fmt::format("size3: player {} moved to {} {} {} {}", int(self->getClientSubId()) + 1, r.x, r.y, r.width, r.height);
+    if (seen.insert(line).second) note("{}", line);
 }
 
 static void pollTrigger() {
@@ -4843,6 +4881,9 @@ bool MyMod::enable() {
         ll::memory::hook(*slot, fn(&viewportDetour), reinterpret_cast<ll::memory::FuncPtr*>(&gViewportOriginal),
                          ll::memory::HookPriority::Normal);
         note("viewport at rva {:X}", reinterpret_cast<uintptr_t>(*slot) - gameBase());
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x65AAA00), fn(&sizeDetour), &gSizeOriginal,
+                             ll::memory::HookPriority::Normal) == 0)
+            note("sizing hooked");
     }
     if (auto slot = findSlot(static_cast<IClientInstance*>(client.as_ptr()), &IClientInstance::getNormalizedViewportSize,
                              "getNormalizedViewportSize")) {
