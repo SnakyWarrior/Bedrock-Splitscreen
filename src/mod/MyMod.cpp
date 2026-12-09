@@ -1189,11 +1189,14 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "ctxgui") note("ctxgui: {}", gCtxGui = arg);
     if (cmd == "watchgui") {
         uintptr_t addr = 0;
-        if (arg > 0)
+        // "watchgui N" player N's pixel height; "watchgui N0OO" (N*1000 + offset) 8 bytes at that offset in its GuiData
+        int who = arg >= 1000 ? arg / 1000 : arg, off = arg >= 1000 ? arg % 1000 : -1;
+        if (who > 0)
             if (auto client = ll::service::getClientInstance())
                 for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
-                    if (c && int(sub) == arg - 1)
-                        if (auto gui = c->getGuiData().get()) addr = uintptr_t(&gui->mScreenSizeData) + 12;
+                    if (c && int(sub) == who - 1)
+                        if (auto gui = c->getGuiData().get())
+                            addr = off < 0 ? uintptr_t(&gui->mScreenSizeData) + 12 : uintptr_t(gui.get()) + off;
         armGuiWatch(addr);
     }
     if (cmd == "vpp3") note("vpp3: {}", gVpp3 = arg);
@@ -4898,7 +4901,8 @@ static void armGuiWatch(uintptr_t addr) {
             c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
             if (GetThreadContext(t, &c)) {
                 c.Dr1 = addr;
-                c.Dr7 = (c.Dr7 & ~(0xF00000ull | 0xCull)) | (addr ? (4 | (0xFull << 20)) : 0); // L1, read/write, 4 bytes
+                // L1, read/write, 4 bytes (8 when the address is 8-aligned)
+                c.Dr7 = (c.Dr7 & ~(0xF00000ull | 0xCull)) | (addr ? (4 | (((addr & 7) ? 0xFull : 0xBull) << 20)) : 0);
                 armed += SetThreadContext(t, &c) ? 1 : 0;
             }
             ResumeThread(t), CloseHandle(t);
