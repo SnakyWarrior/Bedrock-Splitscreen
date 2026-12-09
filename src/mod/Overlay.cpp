@@ -41,7 +41,25 @@ struct Open {
     Pick pick;
     int  focus = -1, number = 0;
     bool focusSquare = false;
+    uint16_t vid = 0; // the controller's vendor: its buttons' pictures
 };
+
+// The game's own button pictures for the controller that moves the menu: PlayStation (Sony), Switch (Nintendo), else Xbox.
+// shortcut: on a Nintendo pad GameInput's A is the bottom button, labelled B there (and B is A); unconfirmed by the user
+struct Glyphs {
+    char const *select, *back, *left, *right;
+};
+Glyphs glyphsFor(uint16_t vid) {
+    constexpr char const* dir = "data/gui/dist/hbui/assets/";
+    static std::string    ps[] = {std::string(dir) + "A-464996f33f5e41cea99e.png", std::string(dir) + "B-6156614a8133471b5f6e.png",
+                                  std::string(dir) + "LB-61b18ff6732def7f9dc4.png", std::string(dir) + "RB-dd7a6fe3b2ca8484959a.png"};
+    static std::string    ns[] = {std::string(dir) + "B-0ed99dcc7c88ed3000db.png", std::string(dir) + "A-4cccefbe0659f849ce10.png",
+                                  std::string(dir) + "LB-b6505e38b7cf7e9e85f9.png", std::string(dir) + "RB-e61d8fc0f14cc3902b60.png"};
+    static std::string    xb[] = {std::string(dir) + "A-92ab2862d0941be634a3.png", std::string(dir) + "B-d658c2c4557e0c9b48ed.png",
+                                  std::string(dir) + "LB-5e69748ac5a8affd5f8d.png", std::string(dir) + "RB-696e802ed4fd417759a3.png"};
+    auto& g = vid == 0x054C ? ps : vid == 0x057E ? ns : xb;
+    return {g[0].c_str(), g[1].c_str(), g[2].c_str(), g[3].c_str()};
+}
 std::map<int, Open> gOpen; // controller -> its menu (each controller has its own)
 int                 gSerial = 0;
 std::wstring gShotPath; // a screenshot of the next frame goes here (then cleared)
@@ -350,8 +368,8 @@ void drawMenu(Open const& open, float windowW, float windowH, int column, int co
     // tabs, LB / RB on either side
     if (m.tabs.size() > 1) {
         float glyph = 12 * t, gy = y + kPad * t / 2 + (kTabs - 4) * t / 2 - glyph / 2 + t;
-        picture(dl, "data/gui/dist/hbui/assets/LB-5e69748ac5a8affd5f8d.png", ImVec2(x0 + kPad * t / 2, gy), glyph);
-        picture(dl, "data/gui/dist/hbui/assets/RB-696e802ed4fd417759a3.png", ImVec2(x0 + pw - kPad * t / 2 - glyph, gy), glyph);
+        picture(dl, glyphsFor(open.vid).left, ImVec2(x0 + kPad * t / 2, gy), glyph);
+        picture(dl, glyphsFor(open.vid).right, ImVec2(x0 + pw - kPad * t / 2 - glyph, gy), glyph);
         float left = x0 + kPad * t / 2 + glyph + 2 * t, right = x0 + pw - kPad * t / 2 - glyph - 2 * t;
         float each = (right - left) / float(m.tabs.size());
         for (int i = 0; i < int(m.tabs.size()); ++i) {
@@ -450,8 +468,8 @@ void drawMenu(Open const& open, float windowW, float windowH, int column, int co
         fx -= 6 * t;
     };
     dl->AddRectFilled(ImVec2(x0, y0 + ph - kFooter * t), ImVec2(x0 + pw, y0 + ph - kFooter * t + t), rgb(kOutline));
-    hint("data/gui/dist/hbui/assets/B-d658c2c4557e0c9b48ed.png", "Back");
-    hint("data/gui/dist/hbui/assets/A-92ab2862d0941be634a3.png", "Select");
+    hint(glyphsFor(open.vid).back, "Back");
+    hint(glyphsFor(open.vid).select, "Select");
 }
 
 // The frame as the player sees it (menu included), as a PNG: a readback copy of the back buffer.
@@ -731,6 +749,9 @@ int open(int pad, Menu menu, Pick pick) {
     o.menu     = std::move(menu);
     o.pick     = std::move(pick);
     o.number   = ++gSerial;
+    o.vid      = 0;
+    for (auto& p : pads::all())
+        if (p.index == pad) o.vid = p.vid;
     return o.number;
 }
 

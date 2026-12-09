@@ -369,7 +369,7 @@ static void dumpPlayers(IMinecraftGame& game);
 static void spanMonitors(bool on);
 static void accountTest();
 static void rejoinAs(SubClientId leaving, int controllerId, int sub, int tries = 0);
-static void signInController(SubClientId owner, int controller, int saved);
+static void signInController(SubClientId owner, int controller, int saved, bool wasPlaying = true);
 static void* firstPlayerPad();
 static void  nameLocalPlayer(int controller, std::string gamertag, int tries);
 static std::string callers();
@@ -3754,11 +3754,15 @@ static void savePersonaDetour(void* self, void* handle) {
 // window (never the Windows account picker, never the Xbox app) - its own real gamertag and, where the game asks,
 // its own real Realms/friends tokens, kept entirely apart from the main account. Its handle is not a real GDK one
 // (see account::own::SlotAccount): every XUser function the game might call on it is covered there.
-static void signInController(SubClientId owner, int controller, int saved = -1) {
+static void signInController(SubClientId owner, int controller, int saved, bool wasPlaying) {
     if (auto c = ll::service::getClientInstance()) traceUserManager(c->getMinecraftGame());
-    // The temporary player already left (the menu's Login with Xbox); bring them back as themselves if this
-    // does not end in a successful sign-in.
-    auto rejoin = [owner, controller] { rejoinAs(owner, controller, int(owner)); };
+    // When this does not end in a sign-in (e.g. the window was closed): a player who was playing on this controller
+    // (and left for it) comes back as themselves; a controller that was only joining stays out and can ask again.
+    auto rejoin = [owner, controller, wasPlaying] {
+        if (wasPlaying) return rejoinAs(owner, controller, int(owner));
+        note("account: no sign-in for controller {}: nobody joins", controller);
+        gJoiningPad.erase(padOfController(controller));
+    };
     if (!account::own::gSlotSafetyReady) {
         note("account: a split-screen player's own account is not available right now");
         return rejoin();
@@ -4255,7 +4259,7 @@ static void runPick(int controller, int pad, int who, MenuItem item, MenuAct act
                 if (who == 0 || (who < 0 && freeSub > 3)) return;
                 quietFor(std::chrono::seconds(30));
                 if (who > 0 && mine != clients.end() && mine->second) mine->second->requestLeaveGameAsync();
-                return signInController(SubClientId(who > 0 ? who : freeSub), controller, act == Act::Account ? item.value : -1);
+                return signInController(SubClientId(who > 0 ? who : freeSub), controller, act == Act::Account ? item.value : -1, who > 0);
             default: return;
             }
     }
