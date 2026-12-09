@@ -1019,9 +1019,11 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvCameraHook, ll::memory::HookPriority::Normal, Level
 // research (three players): each player's interface size, from the whole screen, the safe zone and its part of the
 // screen; "guiscale3 N" makes it N for everyone while three play (0: the game's own)
 static std::atomic<int> gGuiScale3{0};
+static Vec2             gLastScreen{}, gLastSafe{}; // the whole screen and safe zone the game last sized an interface for
 LL_AUTO_TYPE_INSTANCE_HOOK(GuiScaleHook, ll::memory::HookPriority::Normal, GuiData, &GuiData::calculateGuiScale, float, Vec2 const& screen,
                            Vec2 const& safe, ::cg::math::Rect<float> const& part) {
     float r = origin(screen, safe, part);
+    gLastScreen = screen, gLastSafe = safe;
     auto  f = reinterpret_cast<float const*>(&part); // x, y, width, height
     // three players: player 1's half gets the size of a quarter, like players 2 and 3 (the game lays every player's HUD
     // out against player 1's size: a bigger one for player 1 drew the others' HUD at half their part)
@@ -1716,9 +1718,11 @@ static void pollTrigger() {
         // player 1 keeps the same half as with two, so the game would not recalculate it (see GuiScaleHook)
         if (static int lastCount = 0; gSplitCount != lastCount) {
             lastCount = gSplitCount;
-            for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
-                if (c)
-                    if (auto gui = c->getGuiData().get()) gui->mScreenSizeDataValid = false;
+            // 65AAA00 (client, whole screen, safe zone): the game's own per-player sizing (part of the screen, interface
+            // size, screen size data, viewport), found with Ghidra; called by the game only on some changes
+            if (gLastScreen.x > 0)
+                for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+                    if (c) reinterpret_cast<void (*)(void*, Vec2 const*, Vec2 const*)>(gameBase() + 0x65AAA00)(c.get(), &gLastScreen, &gLastSafe);
             note("gui: {} players, sizes worked out again", int(lastCount));
         }
         { // research: each player's interface size and HUD size, logged when they change
