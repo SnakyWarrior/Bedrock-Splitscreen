@@ -336,10 +336,10 @@ void drawMenu(Open const& open, float windowW, float windowH, int column, int co
         content = std::max(content, h);
     }
     int   heightT = kTitle + (m.tabs.size() > 1 ? kTabs : 0) + kPad + content + kFooter;
-    // the game's own interface size, smaller only when the whole window cannot fit it: a player's part too small for
+    // the game's own interface size, smaller (just enough) only when the whole window cannot fit it: a player's part too small for
     // it lets the menu reach over its edges (centred on that part, kept inside the window)
     float fit = std::min(windowH * 0.94f / heightT, windowW * 0.96f / kWidth);
-    float t   = std::min(std::max(1.f, std::round(m.scale)), fit >= 1 ? std::floor(fit) : fit);
+    float t   = std::min(std::max(1.f, std::round(m.scale)), fit); // only as much smaller as it must be
     gT        = t;
     float pw = kWidth * t, ph = heightT * t;
     float x0 = std::round(std::clamp(X + (W - pw) / 2, 3 * t, std::max(3 * t, windowW - pw - 3 * t)));
