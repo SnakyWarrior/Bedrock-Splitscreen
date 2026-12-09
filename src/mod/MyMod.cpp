@@ -1757,6 +1757,22 @@ static uintptr_t frameDetour(Args8 a, Args8 ctx, Args8 c, Args8 d, Args8 e, Args
     return r;
 }
 
+// The interface's projection (4CA9D50, found the same way) is built from the shared context's GuiData too: players 2
+// and 3's HUD was projected with player 1's interface size (half of it with player 1 on a half).
+static ll::memory::FuncPtr gUiProjOriginal = nullptr;
+static void uiProjDetour(uintptr_t ctx) {
+    auto call = [&] { reinterpret_cast<void (*)(uintptr_t)>(gUiProjOriginal)(ctx); };
+    if (!gCtxGui || !ctx) return call();
+    auto  slot = reinterpret_cast<void**>(ctx + 0xA0);
+    int   who  = *reinterpret_cast<uint8_t*>(ctx + 0x74);
+    void* own  = who < 4 ? gGuiBySub[who].load() : nullptr;
+    if (!own || *slot == own) return call();
+    void* was = *slot;
+    *slot     = own;
+    call();
+    *slot = was;
+}
+
 static void pollTrigger() {
     gHeartbeat = nowMs();
     if (!gClientThreadId) {
@@ -5014,6 +5030,9 @@ bool MyMod::enable() {
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4E0B490), fn(&frameDetour), &gFrameOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("frame hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4CA9D50), fn(&uiProjDetour), &gUiProjOriginal,
+                             ll::memory::HookPriority::Normal) == 0)
+            note("interface projection hooked");
     }
     if (auto slot = findSlot(static_cast<IClientInstance*>(client.as_ptr()), &IClientInstance::getNormalizedViewportSize,
                              "getNormalizedViewportSize")) {
