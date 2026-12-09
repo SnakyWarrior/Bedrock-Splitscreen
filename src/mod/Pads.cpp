@@ -93,16 +93,20 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
         my_mod::noteText("pads: reading controllers through GameInput");
         uint16_t last[kMaxPads]{};
         for (;;) {
-            // XInput's Home, by XInput pad: given to the pads XInput sees, in order
-            bool xhome[4]{};
-            for (DWORD i = 0; xstate && i < 4; ++i) {
+            // XInput's state, by XInput slot (the mod's button bits are XInput's), for Home: GameInput's gamepad state
+            // has none. XInput slots and GameInput pads come in different orders, so a slot is paired with the pad
+            // whose other presses match its own at the same moment.
+            uint16_t xbuttons[4]{};
+            for (DWORD k = 0; xstate && k < 4; ++k) {
                 XINPUT_STATE s{};
-                xhome[i] = xstate(i, &s) == ERROR_SUCCESS && (s.Gamepad.wButtons & kHome);
+                if (xstate(k, &s) != ERROR_SUCCESS) continue;
+                auto& g      = s.Gamepad;
+                int   pushed = int(0.6f * 32767);
+                xbuttons[k]  = (g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kLB | kRB | kHome | kA | kB))
+                            | (g.sThumbLY > pushed ? kUp : 0) | (g.sThumbLY < -pushed ? kDown : 0)
+                            | (g.sThumbLX < -pushed ? kLeft : 0) | (g.sThumbLX > pushed ? kRight : 0);
             }
-            int xboxSeen = 0;
             for (int i = 0; i < kMaxPads; ++i) {
-                Pad                                       pad;
-                std::function<void(Pad const&, uint16_t)> onPress;
                 {
                     std::lock_guard lock(gLock);
                     uint16_t        buttons = 0;
@@ -125,13 +129,45 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                             }
                             reading->Release();
                         }
-                        // shortcut: XInput pads are matched to GameInput's Xbox pads by order; wrong only with several
-                        // XInput pads connected in a different order, which then swaps whose Home it is
-                        if (xinputPad(gPads[i].vid) && xboxSeen < 4 && xhome[xboxSeen++]) buttons |= kHome;
                     }
                     gPads[i].buttons = buttons;
-                    pad              = gPads[i];
-                    onPress          = gOnPress;
+                }
+            }
+            {
+                std::lock_guard lock(gLock);
+                static int slotPad[4]{-1, -1, -1, -1}; // XInput slot -> GameInput pad
+                static bool homeWas[4]{};
+                int         xpads = 0, onlyPad = -1;
+                for (int i = 0; i < kMaxPads; ++i)
+                    if (gDevice[i] && xinputPad(gPads[i].vid)) ++xpads, onlyPad = i;
+                for (int k = 0; k < 4; ++k) {
+                    if (slotPad[k] >= 0 && !gDevice[slotPad[k]]) slotPad[k] = -1;
+                    if (uint16_t other = xbuttons[k] & ~kHome) {
+                        int match = -1, matches = 0;
+                        for (int i = 0; i < kMaxPads; ++i)
+                            if (gDevice[i] && xinputPad(gPads[i].vid) && (gPads[i].buttons & ~kHome) == other) match = i, ++matches;
+                        if (matches == 1 && slotPad[k] != match) {
+                            for (auto& p : slotPad)
+                                if (p == match) p = -1;
+                            slotPad[k] = match;
+                            my_mod::noteText(fmt::format("pads: XInput slot {} is pad {} ({:04X}:{:04X})", k, match, gPads[match].vid, gPads[match].pid));
+                        }
+                    }
+                    bool home = xbuttons[k] & kHome;
+                    int  pad  = slotPad[k] >= 0 ? slotPad[k] : xpads == 1 ? onlyPad : -1;
+                    if (home && pad >= 0) gPads[pad].buttons |= kHome;
+                    else if (home && !homeWas[k])
+                        my_mod::noteText(fmt::format("pads: Home on XInput slot {}, not yet known which controller it is: press another button on it first", k));
+                    homeWas[k] = home;
+                }
+            }
+            for (int i = 0; i < kMaxPads; ++i) {
+                Pad                                       pad;
+                std::function<void(Pad const&, uint16_t)> onPress;
+                {
+                    std::lock_guard lock(gLock);
+                    pad     = gPads[i];
+                    onPress = gOnPress;
                 }
                 uint16_t pressed = pad.buttons & ~last[i];
                 last[i]          = pad.buttons;
