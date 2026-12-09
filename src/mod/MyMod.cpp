@@ -1022,7 +1022,15 @@ static std::atomic<int> gGuiScale3{0};
 LL_AUTO_TYPE_INSTANCE_HOOK(GuiScaleHook, ll::memory::HookPriority::Normal, GuiData, &GuiData::calculateGuiScale, float, Vec2 const& screen,
                            Vec2 const& safe, ::cg::math::Rect<float> const& part) {
     float r = origin(screen, safe, part);
-    auto  f = reinterpret_cast<float const*>(&part);
+    auto  f = reinterpret_cast<float const*>(&part); // x, y, width, height
+    // three players: player 1's half gets the size of a quarter, like players 2 and 3 (the game lays every player's HUD
+    // out against player 1's size: a bigger one for player 1 drew the others' HUD at half their part)
+    if (gSplitCount == 3 && gLayout3 && (f[2] > 0.5f || f[3] > 0.5f)) {
+        auto quarter = part;
+        auto q       = reinterpret_cast<float*>(&quarter);
+        q[2] = std::min(q[2], 0.5f), q[3] = std::min(q[3], 0.5f);
+        r = origin(screen, safe, quarter);
+    }
     {
         static std::set<std::string> seen;
         static std::mutex            m;
