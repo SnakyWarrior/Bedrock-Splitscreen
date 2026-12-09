@@ -416,7 +416,7 @@ static uintptr_t gGuiWatch = 0;
 static std::atomic<int>   gVp3{7};
 static std::atomic<bool>  gResize{false}; // research "resize": size every player again now
 static std::atomic<int>   gCtxGui{1}; // "ctxgui 0|1" (see frameDetour)
-static std::atomic<int>   gFix3{5}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
+static std::atomic<int>   gFix3{4}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
 static std::atomic<int>   gVpi3{0};
 static std::atomic<int>   gSsd3{0}; // research "ssd3 N" (see pollTrigger)
@@ -1691,7 +1691,7 @@ static Size2* normSizeDetour(IClientInstance* self, Size2* out) {
 // afterwards each player's viewport and screen size data are moved to the three-player layout.
 static ll::memory::FuncPtr gSizeOriginal = nullptr;
 static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* safe) {
-    bool fix = gFix3 && gSplitCount == 3 && gLayout3;
+    bool fix = (gFix3 & 1) && gSplitCount == 3 && gLayout3;
     gGameRects = fix;
     reinterpret_cast<void (*)(IClientInstance*, Vec2 const*, Vec2 const*)>(gSizeOriginal)(self, screen, safe);
     gGameRects = false;
