@@ -1697,6 +1697,13 @@ static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* sa
         if (auto gui = self->getGuiData().get()) {
             float scale = gui->mGuiScale > 0 ? float(gui->mGuiScale) : 1.f;
             float d[6]{W, H, info.size->x, info.size->y, std::floor(info.size->x / scale), std::floor(info.size->y / scale)};
+            // research: the interface of every player is drawn on one canvas of player 1's pixel size, then stretched over
+            // each player's part. 16: players 2 and 3 say the half's pixel size (their interface fills the canvas);
+            // 32: player 1 says a quarter's pixel size with the half's interface size (squeezed on the canvas, stretched back)
+            bool half = r.width > 0.5f || r.height > 0.5f;
+            float halfW = gDirection == 1 ? std::floor(W * 0.5f) : W, halfH = gDirection == 1 ? H : std::floor(H * 0.5f);
+            if (gFix3 & 16 && !half) d[2] = halfW, d[3] = halfH;
+            if (gFix3 & 32 && half) (gDirection == 1 ? d[3] : d[2]) = std::floor((gDirection == 1 ? H : W) * 0.5f);
             if (gFix3 & 8) { // the sizes only, without the game's "screen size changed" notice (it is shared: it shrank the others' HUD)
                 auto at = reinterpret_cast<float*>(&gui->mScreenSizeData);
                 for (int i = 0; i < 6; ++i) at[i] = d[i];
