@@ -4019,6 +4019,10 @@ static int controllerOfPad(pads::Pad const& pad) {
     if (!handler) return -1;
     auto            name = fmt::format("{:04X}:{:04X}", pad.vid, pad.pid);
     std::lock_guard lock(*handler->mPlayerInputsLock);
+    // first the slot whose main gamepad it is (as padOfController reads it): a slot can keep listing a controller that
+    // moved on (player 1's after a swap), and Home on that controller then opened player 1's menu
+    for (auto& [id, input] : *handler->mPlayerInputs)
+        if (auto pads = gamepadsOf(input); !pads.empty() && deviceName(pads.front()) == name) return id;
     for (auto& [id, input] : *handler->mPlayerInputs)
         for (auto d : gamepadsOf(input))
             if (deviceName(d) == name) return id;
