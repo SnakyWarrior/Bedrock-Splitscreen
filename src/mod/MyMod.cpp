@@ -410,6 +410,7 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
+static std::atomic<int>   gNorm3{1}; // research "norm3 N" (see normSizeDetour)
 static std::map<int, int> gPlayerMenu; // pad -> the player whose menu it has open (client thread)
 // A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
 template <class Clients>
@@ -1169,6 +1170,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "cloudswap") note("cloudswap: {}", gCloudSwap = arg);
     if (cmd == "layout3") note("layout3: {}", bool(gLayout3 = arg != 0));
     if (cmd == "guiscale3") note("guiscale3: {}", gGuiScale3 = arg);
+    if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
@@ -1622,7 +1624,15 @@ static Size2* normSizeDetour(IClientInstance* self, Size2* out) {
     if (gSplitCount != 3 || !gLayout3) return out;
     // every part is half the window across the split axis: player 1's half, the others' quarters (their HUD was laid
     // out at half their width when they kept the game's 0.5 x 0.5)
-    *out = gDirection == 1 ? Size2{0.5f, 1} : Size2{1, 0.5f};
+    // research "norm3 N": 0 the game's own, 1 half the window across the split for everyone, 2 player 1 a quarter (the
+    // others the game's own), 3 a quarter for everyone
+    int sub = int(self->getClientSubId());
+    switch (int(gNorm3)) {
+    case 0: break;
+    case 2: if (sub == 0) *out = {0.5f, 0.5f}; break;
+    case 3: *out = {0.5f, 0.5f}; break;
+    default: *out = gDirection == 1 ? Size2{0.5f, 1} : Size2{1, 0.5f};
+    }
     return out;
 }
 
