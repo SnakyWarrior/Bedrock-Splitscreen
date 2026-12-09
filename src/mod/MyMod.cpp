@@ -1712,6 +1712,15 @@ static void pollTrigger() {
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
         applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
+        // when the number of players changes, every player's interface size is worked out again: with three players
+        // player 1 keeps the same half as with two, so the game would not recalculate it (see GuiScaleHook)
+        if (static int lastCount = 0; gSplitCount != lastCount) {
+            lastCount = gSplitCount;
+            for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+                if (c)
+                    if (auto gui = c->getGuiData().get()) gui->mScreenSizeDataValid = false;
+            note("gui: {} players, sizes worked out again", int(lastCount));
+        }
         { // research: each player's interface size and HUD size, logged when they change
             static std::string last;
             std::string        now;
