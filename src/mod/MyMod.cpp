@@ -1697,7 +1697,10 @@ static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* sa
         if (auto gui = self->getGuiData().get()) {
             float scale = gui->mGuiScale > 0 ? float(gui->mGuiScale) : 1.f;
             float d[6]{W, H, info.size->x, info.size->y, std::floor(info.size->x / scale), std::floor(info.size->y / scale)};
-            reinterpret_cast<void (*)(void*, float const*)>(gameBase() + 0xE96F30)(gui, d);
+            if (gFix3 & 8) { // the sizes only, without the game's "screen size changed" notice (it is shared: it shrank the others' HUD)
+                auto at = reinterpret_cast<float*>(&gui->mScreenSizeData);
+                for (int i = 0; i < 6; ++i) at[i] = d[i];
+            } else reinterpret_cast<void (*)(void*, float const*)>(gameBase() + 0xE96F30)(gui, d);
         }
     static std::set<std::string> seen;
     auto line = fmt::format("size3: player {} moved to {} {} {} {}", int(self->getClientSubId()) + 1, r.x, r.y, r.width, r.height);
