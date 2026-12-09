@@ -411,6 +411,7 @@ static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1};
+static void armGuiWatch(uintptr_t addr);
 static std::atomic<int>   gVp3{7};
 static std::atomic<int>   gFix3{5}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
@@ -1181,6 +1182,15 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
     if (cmd == "vp3") note("vp3: {}", gVp3 = arg);
     if (cmd == "fix3") note("fix3: {}", gFix3 = arg);
+    if (cmd == "watchgui") {
+        uintptr_t addr = 0;
+        if (arg > 0)
+            if (auto client = ll::service::getClientInstance())
+                for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+                    if (c && int(sub) == arg - 1)
+                        if (auto gui = c->getGuiData().get()) addr = uintptr_t(&gui->mScreenSizeData) + 12;
+        armGuiWatch(addr);
+    }
     if (cmd == "vpp3") note("vpp3: {}", gVpp3 = arg);
     if (cmd == "vpi3") note("vpi3: {}", gVpi3 = arg);
     if (cmd == "ssd3") gSsdDone = false, note("ssd3: {}", gSsd3 = arg);
@@ -4838,9 +4848,55 @@ static void armWatch() {
     CloseHandle(snap);
     note("watchst: flag {:X} = {}, armed on {} threads", gWatchAddr, *reinterpret_cast<uint8_t*>(gWatchAddr), armed);
 }
+// research "watchgui N": hardware read/write watchpoint (DR1, 4 bytes) on player N's stored pixel height of its part
+// (GuiData screen size data, 4th float), on every thread; "watchgui 0" takes it off. Each new reader is logged once.
+static uintptr_t gGuiWatch = 0;
+static void armGuiWatch(uintptr_t addr) {
+    std::thread([addr] {
+        HANDLE        snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        THREADENTRY32 te{sizeof(te)};
+        int           armed = 0;
+        for (BOOL ok = Thread32First(snap, &te); ok; ok = Thread32Next(snap, &te)) {
+            if (te.th32OwnerProcessID != GetCurrentProcessId() || te.th32ThreadID == GetCurrentThreadId()) continue;
+            HANDLE t = OpenThread(THREAD_ALL_ACCESS, FALSE, te.th32ThreadID);
+            if (!t) continue;
+            SuspendThread(t);
+            CONTEXT c{};
+            c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+            if (GetThreadContext(t, &c)) {
+                c.Dr1 = addr;
+                c.Dr7 = (c.Dr7 & ~(0xF00000ull | 0xCull)) | (addr ? (4 | (0xFull << 20)) : 0); // L1, read/write, 4 bytes
+                armed += SetThreadContext(t, &c) ? 1 : 0;
+            }
+            ResumeThread(t), CloseHandle(t);
+        }
+        CloseHandle(snap);
+        note("watchgui: {:X} armed on {} threads", addr, armed);
+    }).join();
+}
 // research: log where exceptions are thrown (first 40 distinct stacks), to find what cuts a VV frame short with 3+ players
 static LONG CALLBACK exceptionLogger(EXCEPTION_POINTERS* info) {
     auto code = info->ExceptionRecord->ExceptionCode;
+    if (code == EXCEPTION_SINGLE_STEP && (info->ContextRecord->Dr6 & 2)) {
+        static std::set<uintptr_t> seen;
+        static std::mutex          m;
+        auto                       rip = info->ContextRecord->Rip - gameBase();
+        bool                       fresh;
+        {
+            std::lock_guard lock(m);
+            fresh = seen.size() < 60 && seen.insert(rip).second;
+        }
+        if (fresh) {
+            void*       frames[16];
+            USHORT      n = RtlCaptureStackBackTrace(0, 16, frames, nullptr);
+            std::string where;
+            for (USHORT i = 0; i < n; ++i)
+                if (auto a = uintptr_t(frames[i]); a >= gameBase() && a < gameBase() + 0x13847000) where += fmt::format(" {:X}", a - gameBase());
+            note("watchgui: rip {:X} thread {} at{}", rip, GetCurrentThreadId(), where);
+        }
+        info->ContextRecord->Dr6 = 0;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (code == EXCEPTION_SINGLE_STEP && (info->ContextRecord->Dr6 & 1)) {
         void*       frames[24];
         USHORT      n = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
