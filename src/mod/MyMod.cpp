@@ -409,6 +409,22 @@ static void joinAs(IMinecraftGame& game, int controllerId, int sub);
 static void openPlayersMenu(int controller, int pad, int who, int tab, int focus);
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
+static std::map<int, int> gPlayerMenu; // pad -> the player whose menu it has open (client thread)
+// A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
+template <class Clients>
+static bool playerArea(Clients const& clients, int who, float (&area)[4]) {
+    float right = 0, bottom = 0;
+    for (auto& [sub, c] : clients)
+        if (c) {
+            auto& v = c->getViewportInfo();
+            right = std::max(right, v.offset->x + v.size->x), bottom = std::max(bottom, v.offset->y + v.size->y);
+        }
+    auto it = clients.find(SubClientId(who));
+    if (it == clients.end() || !it->second || right <= 0 || bottom <= 0) return false;
+    auto& v = it->second->getViewportInfo();
+    area[0] = v.offset->x / right, area[1] = v.offset->y / bottom, area[2] = v.size->x / right, area[3] = v.size->y / bottom;
+    return true;
+}
 static std::map<int, std::chrono::steady_clock::time_point> gJoiningPad; // pad -> when its player was picked (client thread)
 static void joinFresh(IMinecraftGame& game, int controller, int sub);
 // Experiment (Vibrant Visuals in split screen): which callers of ClientInstance::isSplitScreenActive and the split
@@ -1563,6 +1579,17 @@ static void pollTrigger() {
             if (auto first = map.at(SubClientId::PrimaryClient))
                 if (int pad = padOfController(first->getControllerId()); pad >= 0 && overlay::isOpen(pad)) overlay::press(pad, pads::kB);
     escWasDown = esc;
+    // an open player menu follows its player's part of the screen (it moves when players join or leave)
+    if (client)
+        for (auto it = gPlayerMenu.begin(); it != gPlayerMenu.end();) {
+            if (!overlay::isOpen(it->first)) {
+                it = gPlayerMenu.erase(it);
+                continue;
+            }
+            float area[4];
+            if (playerArea(client->getMinecraftGame().getClientInstanceMap(), it->second, area)) overlay::moveTo(it->first, area);
+            ++it;
+        }
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
         applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
@@ -4107,17 +4134,8 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
         if (auto gui = it->second->getGuiData().get(); gui && float(gui->mGuiScale) > 0)
             menu.scale = std::max(float(gui->mGuiScale), gWholeGuiScale); // the whole window's size: the overlay shrinks it if it cannot fit
     if (who >= 0) { // on that player's own part of the screen
-        float right = 0, bottom = 0;
-        for (auto& [sub, c] : clients)
-            if (c) {
-                auto& v = c->getViewportInfo();
-                right = std::max(right, v.offset->x + v.size->x), bottom = std::max(bottom, v.offset->y + v.size->y);
-            }
-        if (auto it = clients.find(SubClientId(who)); it != clients.end() && it->second && right > 0 && bottom > 0) {
-            auto& v   = it->second->getViewportInfo();
-            menu.area[0] = v.offset->x / right, menu.area[1] = v.offset->y / bottom;
-            menu.area[2] = v.size->x / right, menu.area[3] = v.size->y / bottom;
-        }
+        playerArea(clients, who, menu.area);
+        gPlayerMenu[pad] = who;
     } else {
         menu.title    = tr("splitscreen.title.choose");
         menu.closesAt = (std::chrono::steady_clock::now() + std::chrono::seconds(10)).time_since_epoch().count();

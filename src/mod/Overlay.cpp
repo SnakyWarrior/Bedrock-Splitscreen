@@ -767,6 +767,11 @@ void close(int number) {
         if (f) f(-1, -1, false);
 }
 
+void moveTo(int pad, float const (&area)[4]) {
+    std::lock_guard lock(gLock);
+    if (auto it = gOpen.find(pad); it != gOpen.end()) std::copy(area, area + 4, it->second.menu.area);
+}
+
 bool isOpen(int pad) {
     std::lock_guard lock(gLock);
     return gOpen.contains(pad);
