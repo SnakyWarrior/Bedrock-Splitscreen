@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-09
+
+### Added
+
+- **Vibrant Visuals: every player's own cloud shadow**, instead of player 1's.
+- **Home closes the menu** it opened, and **Esc** closes player 1's menu.
+
+### Changed
+
+- **Menus are as large as the game's interface with the whole window**, not a split screen player's smaller one; a menu that does not fit in its player's part of the screen shrinks just enough to fit.
+- An open menu follows its player's part of the screen when players join or leave.
+
+### Fixed
+
+- **Home on controllers in XInput mode** (8BitDo, GameSir and other non-Microsoft pads) works, and with several of them each one's Home opens its own menu.
+- Vibrant Visuals: player 2's own shadow no longer follows player 1 when player 1 moves.
+
 ## [2.1.0] - 2026-12-09
 
 Vibrant Visuals in split screen, and controllers read the way the game reads them.
@@ -178,7 +195,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.1.0...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.2.0...HEAD
+[2.2.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v1.4.0...v2.0.0
 [1.4.0]: https://github.com/SnakyWarrior/SplitScreenMod/compare/v1.3.0...v1.4.0
