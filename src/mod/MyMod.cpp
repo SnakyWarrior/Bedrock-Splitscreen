@@ -3355,7 +3355,7 @@ static void setViewportDetour(void* self, mce::ViewportInfo const& info) {
                                 info.offset->x, info.offset->y, uintptr_t(_ReturnAddress()) - gameBase());
         if (seen.size() < 200 && seen.insert(line).second) note("{}", line);
     }
-    if (gVpi3 && gSplitCount == 3 && gLayout3 && sub == 0) { // research "vpi3 1": player 1's viewport the size of a quarter
+    if (gVpi3 && gSplitCount == 3 && gLayout3 && sub == 0 && uintptr_t(_ReturnAddress()) - gameBase() == 0x65AACDD) { // research "vpi3 1": player 1's viewport the size of a quarter
         // the size is held by pointer: change it for the call only
         float& side = const_cast<float&>(gDirection == 1 ? info.size->y : info.size->x);
         float  was  = side;
