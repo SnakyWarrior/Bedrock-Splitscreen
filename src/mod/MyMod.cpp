@@ -410,7 +410,9 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
-static std::atomic<int>   gNorm3{1}; // research "norm3 N" (see normSizeDetour)
+static std::atomic<int>   gNorm3{1};
+static std::atomic<int>   gVp3{7};
+static std::atomic<int>   gVpi3{0}; // research "vpi3 0|1" (see setViewportDetour) // research "vp3 mask" (see viewportDetour) // research "norm3 N" (see normSizeDetour)
 static std::atomic<int>   gDirection{0}; // the split direction of the last three-player layout (0 top and bottom, 1 side by side)
 static std::map<int, int> gPlayerMenu; // pad -> the player whose menu it has open (client thread)
 // A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
@@ -1173,6 +1175,8 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "layout3") note("layout3: {}", bool(gLayout3 = arg != 0));
     if (cmd == "guiscale3") note("guiscale3: {}", gGuiScale3 = arg);
     if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
+    if (cmd == "vp3") note("vp3: {}", gVp3 = arg);
+    if (cmd == "vpi3") note("vpi3: {}", gVpi3 = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
@@ -1593,7 +1597,19 @@ static ViewRect                         gRects[4]{};                // each play
 
 static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint64_t count, int direction) {
     reinterpret_cast<ViewportFn>(gViewportOriginal.load())(self, out, id, count, direction);
+    { // research: every caller with its count, once
+        static std::set<std::string> seen;
+        static std::mutex            m;
+        auto line = fmt::format("viewport call: player {} count {} dir {} from {:X}", int(id) + 1, count, direction, uintptr_t(_ReturnAddress()) - gameBase());
+        std::lock_guard lock(m);
+        if (seen.insert(line).second) note("{}", line);
+    }
     if (count != 3 || !gLayout3) return out;
+    { // research "vp3 mask": which callers get the new layout (1 the per-player sizing 65AAABA, 2 E9A3B9, 4 the rest)
+        auto from = uintptr_t(_ReturnAddress()) - gameBase();
+        int  bit  = from == 0x65AAABA ? 1 : from == 0xE9A3B9 ? 2 : 4;
+        if (!(gVp3 & bit)) return out;
+    }
     gDirection = direction;
     // which player is which, from the game's quarter: top-left, top-right, bottom-left
     int  slot     = out->y >= 0.5f ? 2 : out->x >= 0.5f ? 1 : 0;
@@ -3333,11 +3349,16 @@ static void setViewportDetour(void* self, mce::ViewportInfo const& info) {
     if (auto client = ll::service::getClientInstance())
         for (auto& [id, other] : client->getMinecraftGame().getClientInstanceMap())
             if (other && other.get() == self) sub = int(id);
-    static int logged = 0;
-    if (logged < 60) {
-        ++logged;
-        note("viewport: player {} asked for size {} x {} offset {} , {}", sub + 1, info.size->x, info.size->y, info.offset->x,
-             info.offset->y);
+    { // research: each player's viewport, once per value
+        static std::set<std::string> seen;
+        auto line = fmt::format("viewport: player {} asked for size {} x {} offset {} , {}", sub + 1, info.size->x, info.size->y,
+                                info.offset->x, info.offset->y);
+        if (seen.size() < 200 && seen.insert(line).second) note("{}", line);
+    }
+    if (gVpi3 && gSplitCount == 3 && gLayout3 && sub == 0) { // research "vpi3 1": player 1's viewport the size of a quarter
+        mce::ViewportInfo changed = info;
+        (gDirection == 1 ? changed.size->y : changed.size->x) *= 0.5f;
+        return original(self, changed);
     }
     if (!gSpan || (sub != 0 && sub != 1)) return original(self, info);
     auto&               screen = gScreens[sub];
