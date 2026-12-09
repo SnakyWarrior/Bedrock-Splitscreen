@@ -412,7 +412,9 @@ static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1};
 static std::atomic<int>   gVp3{7};
-static std::atomic<int>   gVpi3{0}; // research "vpi3 0|1" (see setViewportDetour) // research "vp3 mask" (see viewportDetour) // research "norm3 N" (see normSizeDetour)
+static std::atomic<int>   gVpi3{0};
+static std::atomic<int>   gSsd3{0}; // research "ssd3 N" (see pollTrigger)
+static bool              gSsdDone = false; // research "vpi3 0|1" (see setViewportDetour) // research "vp3 mask" (see viewportDetour) // research "norm3 N" (see normSizeDetour)
 static std::atomic<int>   gDirection{0}; // the split direction of the last three-player layout (0 top and bottom, 1 side by side)
 static std::map<int, int> gPlayerMenu; // pad -> the player whose menu it has open (client thread)
 // A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
@@ -1177,6 +1179,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
     if (cmd == "vp3") note("vp3: {}", gVp3 = arg);
     if (cmd == "vpi3") note("vpi3: {}", gVpi3 = arg);
+    if (cmd == "ssd3") gSsdDone = false, note("ssd3: {}", gSsd3 = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
@@ -1773,6 +1776,17 @@ static void pollTrigger() {
             gNudgeWindow = 2;
             note("gui: {} players, sizes worked out again", int(lastCount));
         }
+        // research "ssd3 N": player N's stored part size (px and interface units) halved along player 1's full side
+        if (int who = gSsd3; who && gSplitCount == 3 && gLayout3)
+            for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+                if (c && int(sub) == who - 1)
+                    if (auto gui = c->getGuiData().get(); gui && !gSsdDone) {
+                        auto d = reinterpret_cast<float*>(&gui->mScreenSizeData);
+                        int  k = gDirection == 1 ? 1 : 0;
+                        d[2 + k] *= 0.5f, d[4 + k] *= 0.5f;
+                        gSsdDone = true;
+                        note("ssd3: player {} sizes now {} {} {} {}", who, d[2], d[3], d[4], d[5]);
+                    }
         { // research: each player's interface size and HUD size, logged when they change
             static std::string last;
             std::string        now;
