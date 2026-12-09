@@ -625,6 +625,11 @@ static uintptr_t fpPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8
         auto copy = reinterpret_cast<void (*)(Args8, char*)>(gameBase() + 0x56674C0);
         auto dtor = reinterpret_cast<void (*)(Args8)>(gameBase() + 0x56676B0);
         dtor(h), copy(h, beg + pass * 0x170);
+        // and frameImpl's other copy (rbp+0x27a0, made at 55F5C94 from the first entry), which still centred it on player 1
+        if (gFpSwap >= 1) {
+            auto copy2 = reinterpret_cast<void (*)(char*, char*)>(gameBase() + 0x56670A0);
+            dtor(Args8(rbp + 0x27a0)), copy2(rbp + 0x27a0, beg + pass * 0x170);
+        }
         *reinterpret_cast<uint16_t*>(rbp + 0x28c8) = std::max<uint16_t>(*reinterpret_cast<uint16_t*>(beg + pass * 0x170 + 0xc), 1);
     }
     return orig(a, b, c, d, e, f, g, h, i, j);
