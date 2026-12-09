@@ -93,11 +93,17 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
         my_mod::noteText("pads: reading controllers through GameInput");
         uint16_t last[kMaxPads]{};
         for (;;) {
-            // XInput's Home, by XInput pad: given to the pads XInput sees, in order
-            bool xhome[4]{};
+            // XInput's buttons (Home included; the mod's bits are XInput's), by XInput pad: given to the pads XInput
+            // sees, in order. Some pads in XInput mode (an 8BitDo) gave GameInput readings without their presses.
+            uint16_t xbuttons[4]{};
             for (DWORD i = 0; xstate && i < 4; ++i) {
                 XINPUT_STATE s{};
-                xhome[i] = xstate(i, &s) == ERROR_SUCCESS && (s.Gamepad.wButtons & kHome);
+                if (xstate(i, &s) != ERROR_SUCCESS) continue;
+                auto& g     = s.Gamepad;
+                int   pushed   = int(0.6f * 32767);
+                xbuttons[i] = (g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kLB | kRB | kHome | kA | kB))
+                            | (g.sThumbLY > pushed ? kUp : 0) | (g.sThumbLY < -pushed ? kDown : 0) | (g.sThumbLX < -pushed ? kLeft : 0)
+                            | (g.sThumbLX > pushed ? kRight : 0);
             }
             int xboxSeen = 0;
             for (int i = 0; i < kMaxPads; ++i) {
@@ -126,8 +132,17 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                             reading->Release();
                         }
                         // shortcut: XInput pads are matched to GameInput's Xbox pads by order; wrong only with several
-                        // XInput pads connected in a different order, which then swaps whose Home it is
-                        if (xinputPad(gPads[i].vid) && xboxSeen < 4 && xhome[xboxSeen++]) buttons |= kHome;
+                        // XInput pads connected in a different order, which then swaps whose buttons they are
+                        uint16_t fromGameInput = buttons, fromXInput = 0;
+                        if (xinputPad(gPads[i].vid) && xboxSeen < 4) fromXInput = xbuttons[xboxSeen++];
+                        buttons |= fromXInput;
+                        // log once per pad which way its presses come (to tell whether XInput is still needed)
+                        static bool told[kMaxPads][2]{};
+                        for (int w = 0; w < 2; ++w)
+                            if ((w ? fromXInput : fromGameInput & ~kHome) && !told[i][w]) {
+                                told[i][w] = true;
+                                my_mod::noteText(fmt::format("pads: pad {} ({:04X}:{:04X}) presses come through {}", i, gPads[i].vid, gPads[i].pid, w ? "XInput" : "GameInput"));
+                            }
                     }
                     gPads[i].buttons = buttons;
                     pad              = gPads[i];
