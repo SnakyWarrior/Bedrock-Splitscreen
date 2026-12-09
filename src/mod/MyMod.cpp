@@ -3351,14 +3351,18 @@ static void setViewportDetour(void* self, mce::ViewportInfo const& info) {
             if (other && other.get() == self) sub = int(id);
     { // research: each player's viewport, once per value
         static std::set<std::string> seen;
-        auto line = fmt::format("viewport: player {} asked for size {} x {} offset {} , {}", sub + 1, info.size->x, info.size->y,
-                                info.offset->x, info.offset->y);
+        auto line = fmt::format("viewport: player {} asked for size {} x {} offset {} , {} from {:X}", sub + 1, info.size->x, info.size->y,
+                                info.offset->x, info.offset->y, uintptr_t(_ReturnAddress()) - gameBase());
         if (seen.size() < 200 && seen.insert(line).second) note("{}", line);
     }
     if (gVpi3 && gSplitCount == 3 && gLayout3 && sub == 0) { // research "vpi3 1": player 1's viewport the size of a quarter
-        mce::ViewportInfo changed = info;
-        (gDirection == 1 ? changed.size->y : changed.size->x) *= 0.5f;
-        return original(self, changed);
+        // the size is held by pointer: change it for the call only
+        float& side = const_cast<float&>(gDirection == 1 ? info.size->y : info.size->x);
+        float  was  = side;
+        side *= 0.5f;
+        original(self, info);
+        side = was;
+        return;
     }
     if (!gSpan || (sub != 0 && sub != 1)) return original(self, info);
     auto&               screen = gScreens[sub];
