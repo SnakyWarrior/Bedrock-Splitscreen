@@ -412,6 +412,7 @@ static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1};
 static void armGuiWatch(uintptr_t addr);
+static uintptr_t gGuiWatch = 0;
 static std::atomic<int>   gVp3{7};
 static std::atomic<int>   gFix3{5}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
@@ -4850,8 +4851,8 @@ static void armWatch() {
 }
 // research "watchgui N": hardware read/write watchpoint (DR1, 4 bytes) on player N's stored pixel height of its part
 // (GuiData screen size data, 4th float), on every thread; "watchgui 0" takes it off. Each new reader is logged once.
-static uintptr_t gGuiWatch = 0;
 static void armGuiWatch(uintptr_t addr) {
+    if (addr) gGuiWatch = addr;
     std::thread([addr] {
         HANDLE        snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         THREADENTRY32 te{sizeof(te)};
@@ -4880,6 +4881,11 @@ static LONG CALLBACK exceptionLogger(EXCEPTION_POINTERS* info) {
     if (code == EXCEPTION_SINGLE_STEP && (info->ContextRecord->Dr6 & 2)) {
         static std::set<uintptr_t> seen;
         static std::mutex          m;
+        static uintptr_t           run = 0;
+        if (run != gGuiWatch) {
+            std::lock_guard lock(m);
+            seen.clear(), run = gGuiWatch;
+        }
         auto                       rip = info->ContextRecord->Rip - gameBase();
         bool                       fresh;
         {
