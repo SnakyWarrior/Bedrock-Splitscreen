@@ -411,6 +411,7 @@ static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1}; // research "norm3 N" (see normSizeDetour)
+static std::atomic<int>   gDirection{0}; // the split direction of the last three-player layout (0 top and bottom, 1 side by side)
 static std::map<int, int> gPlayerMenu; // pad -> the player whose menu it has open (client thread)
 // A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
 template <class Clients>
@@ -1020,19 +1021,20 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvCameraHook, ll::memory::HookPriority::Normal, Level
 // research (three players): each player's interface size, from the whole screen, the safe zone and its part of the
 // screen; "guiscale3 N" makes it N for everyone while three play (0: the game's own)
 static std::atomic<int> gGuiScale3{0};
-static Vec2             gLastScreen{}, gLastSafe{}; // the whole screen and safe zone the game last sized an interface for
+static Vec2             gLastScreen{}, gLastSafe{};
+static int              gNudgeWindow = 0; // steps left of the window size nudge (client thread) // the whole screen and safe zone the game last sized an interface for
 LL_AUTO_TYPE_INSTANCE_HOOK(GuiScaleHook, ll::memory::HookPriority::Normal, GuiData, &GuiData::calculateGuiScale, float, Vec2 const& screen,
                            Vec2 const& safe, ::cg::math::Rect<float> const& part) {
     float r = origin(screen, safe, part);
     gLastScreen = screen, gLastSafe = safe;
     auto  f = reinterpret_cast<float const*>(&part); // x, y, width, height
-    // three players: player 1's half gets the size of a quarter, like players 2 and 3 (the game lays every player's HUD
-    // out against player 1's size: a bigger one for player 1 drew the others' HUD at half their part)
-    if (gSplitCount == 3 && gLayout3 && (f[2] > 0.5f || f[3] > 0.5f)) {
-        auto quarter = part;
-        auto q       = reinterpret_cast<float*>(&quarter);
-        q[2] = std::min(q[2], 0.5f), q[3] = std::min(q[3], 0.5f);
-        r = origin(screen, safe, quarter);
+    // three players: players 2 and 3 get the size of player 1's half too. Every player's interface must have one size
+    // (seen with screenshots: mixed sizes drew the HUD of some at half their part, or not at all), and the half's is
+    // the one the game would use for two players.
+    if (gSplitCount == 3 && gLayout3 && f[2] <= 0.5f && f[3] <= 0.5f) {
+        auto half = part;
+        reinterpret_cast<float*>(&half)[gDirection == 1 ? 3 : 2] = 1;
+        r = origin(screen, safe, half);
     }
     {
         static std::set<std::string> seen;
@@ -1587,7 +1589,6 @@ struct ViewRect {
 };
 using ViewportFn = ViewRect* (*)(void*, ViewRect*, SubClientId, uint64_t, int);
 static std::atomic<ll::memory::FuncPtr> gViewportOriginal = nullptr; // read on the render thread
-static std::atomic<int>                 gDirection{0};
 static ViewRect                         gRects[4]{};                // each player's part with three players
 
 static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint64_t count, int direction) {
@@ -1724,6 +1725,24 @@ static void pollTrigger() {
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
         applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
+        if (gNudgeWindow > 0) {
+            HWND window = nullptr;
+            EnumWindows(
+                [](HWND h, LPARAM out) {
+                    DWORD p = 0;
+                    GetWindowThreadProcessId(h, &p);
+                    if (p != GetCurrentProcessId() || !IsWindowVisible(h) || GetWindow(h, GW_OWNER)) return TRUE;
+                    *reinterpret_cast<HWND*>(out) = h;
+                    return FALSE;
+                },
+                reinterpret_cast<LPARAM>(&window)
+            );
+            if (RECT rc; window && GetClientRect(window, &rc)) {
+                int less = --gNudgeWindow; // 1: one pixel narrower, 0: the real size again
+                PostMessageW(window, WM_SIZE, IsZoomed(window) ? SIZE_MAXIMIZED : SIZE_RESTORED,
+                             MAKELPARAM(rc.right - rc.left - less, rc.bottom - rc.top));
+            } else gNudgeWindow = 0;
+        }
         // when the number of players changes, every player's interface size is worked out again: with three players
         // player 1 keeps the same half as with two, so the game would not recalculate it (see GuiScaleHook)
         if (static int lastCount = 0; gSplitCount != lastCount) {
@@ -1733,6 +1752,9 @@ static void pollTrigger() {
             if (gLastScreen.x > 0)
                 for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
                     if (c) reinterpret_cast<void (*)(void*, Vec2 const*, Vec2 const*)>(gameBase() + 0x65AAA00)(c.get(), &gLastScreen, &gLastSafe);
+            // the interface keeps its old size until the window changes size: tell the window it did (1 px less, then
+            // back), as a resize by hand does (shortcut: a window message, not the game's own resize path)
+            gNudgeWindow = 2;
             note("gui: {} players, sizes worked out again", int(lastCount));
         }
         { // research: each player's interface size and HUD size, logged when they change
