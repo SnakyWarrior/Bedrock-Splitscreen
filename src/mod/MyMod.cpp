@@ -412,7 +412,7 @@ static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1};
 static std::atomic<int>   gVp3{7};
-static std::atomic<int>   gFix3{3}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
+static std::atomic<int>   gFix3{1}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
 static std::atomic<int>   gVpi3{0};
 static std::atomic<int>   gSsd3{0}; // research "ssd3 N" (see pollTrigger)
