@@ -30,8 +30,11 @@ IGameInputDevice*                                 gDevice[kMaxPads]{}; // the de
 std::function<void(Pad const&, uint16_t pressed)> gOnPress;
 
 // the raw controller button that is Home, for pads whose gamepad state lacks it (-1: none known)
-// shortcut: none known yet (a Switch Pro's Home did not show among its raw buttons); add them as the log finds them
-int homeButton(uint16_t, uint16_t) { return -1; }
+// shortcut: only pads seen so far; add more as the "raw button" log lines show their Home
+int homeButton(uint16_t vid, uint16_t pid) {
+    if (vid == 0x057E && pid == 0x2009) return 10; // Nintendo Switch Pro (and pads in Switch mode)
+    return -1;
+}
 
 uint16_t toButtons(GameInputGamepadState const& g) {
     uint16_t b = 0;
