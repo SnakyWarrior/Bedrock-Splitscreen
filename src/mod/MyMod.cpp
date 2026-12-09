@@ -414,6 +414,7 @@ static std::atomic<int>   gNorm3{1};
 static void armGuiWatch(uintptr_t addr);
 static uintptr_t gGuiWatch = 0;
 static std::atomic<int>   gVp3{7};
+static std::atomic<bool>  gResize{false}; // research "resize": size every player again now
 static std::atomic<int>   gCtxGui{1}; // "ctxgui 0|1" (see frameDetour)
 static std::atomic<int>   gFix3{5}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
@@ -1184,6 +1185,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "norm3") note("norm3: {}", gNorm3 = arg);
     if (cmd == "vp3") note("vp3: {}", gVp3 = arg);
     if (cmd == "fix3") note("fix3: {}", gFix3 = arg);
+    if (cmd == "resize") gResize = true;
     if (cmd == "ctxgui") note("ctxgui: {}", gCtxGui = arg);
     if (cmd == "watchgui") {
         uintptr_t addr = 0;
@@ -1863,7 +1865,7 @@ static void pollTrigger() {
             if (c && int(sub) >= 0 && int(sub) < 4) gGuiBySub[int(sub)] = c->getGuiData().get();
         // when the number of players changes, every player's interface size is worked out again: with three players
         // player 1 keeps the same half as with two, so the game would not recalculate it (see GuiScaleHook)
-        if (static int lastCount = 0; gSplitCount != lastCount) {
+        if (static int lastCount = 0; gSplitCount != lastCount || gResize.exchange(false)) {
             lastCount = gSplitCount;
             // 65AAA00 (client, whole screen, safe zone): the game's own per-player sizing (part of the screen, interface
             // size, screen size data, viewport), found with Ghidra; called by the game only on some changes
