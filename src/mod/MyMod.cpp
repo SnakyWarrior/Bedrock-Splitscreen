@@ -409,6 +409,7 @@ static void joinAs(IMinecraftGame& game, int controllerId, int sub);
 static void openPlayersMenu(int controller, int pad, int who, int tab, int focus);
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
+static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::map<int, int> gPlayerMenu; // pad -> the player whose menu it has open (client thread)
 // A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
 template <class Clients>
@@ -1139,6 +1140,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     }
     if (cmd == "fpswap") note("fpswap: {}", gFpSwap = arg);
     if (cmd == "cloudswap") note("cloudswap: {}", gCloudSwap = arg);
+    if (cmd == "layout3") note("layout3: {}", bool(gLayout3 = arg != 0));
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
@@ -1546,6 +1548,49 @@ static void watchdog() {
 }
 
 static float gWholeGuiScale = 0; // the game's interface size with the whole window (pollTrigger)
+// ---- Three players: the game lays out quarters and leaves one black. Player 1 gets that half of the screen (the
+// whole top when top and bottom, the whole left side by side); players 2 and 3 share the other half. ----
+// IClientInstance::calculateViewPortModifiers, hooked at the function itself (the HUD calls it directly). Instance
+// methods return structs through a hidden pointer passed after `this`.
+struct ViewRect {
+    float x, y, width, height; // fractions of the window
+};
+using ViewportFn = ViewRect* (*)(void*, ViewRect*, SubClientId, uint64_t, int);
+static std::atomic<ll::memory::FuncPtr> gViewportOriginal = nullptr; // read on the render thread
+static std::atomic_bool                 gThree{false};              // the last layout asked for was for three players
+static std::atomic<int>                 gDirection{0};
+static ViewRect                         gRects[4]{};                // each player's part with three players
+
+static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint64_t count, int direction) {
+    reinterpret_cast<ViewportFn>(gViewportOriginal.load())(self, out, id, count, direction);
+    gThree     = count == 3;
+    gDirection = direction;
+    if (count != 3 || !gLayout3) return out;
+    // which player is which, from the game's quarter: top-left, top-right, bottom-left
+    int  slot     = out->y >= 0.5f ? 2 : out->x >= 0.5f ? 1 : 0;
+    bool vertical = direction == 1;
+    if (slot == 0) *out = vertical ? ViewRect{0, 0, 0.5f, 1} : ViewRect{0, 0, 1, 0.5f};
+    else if (vertical) *out = {0.5f, slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f};
+    else *out = {slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f, 0.5f};
+    gRects[int(id) & 3] = *out;
+    return out;
+}
+
+// The HUD sizes itself from IClientInstance::getNormalizedViewportSize, which has its own idea of the 3-player layout.
+// It multiplies the viewport by this along the axis the game never splits in the chosen direction (height side by
+// side, width top and bottom), so that axis stays 1 or the HUD shrinks to half its part.
+struct Size2 {
+    float x, y;
+};
+static std::atomic<ll::memory::FuncPtr> gNormSizeOriginal = nullptr;
+static Size2* normSizeDetour(IClientInstance* self, Size2* out) {
+    reinterpret_cast<Size2* (*)(IClientInstance*, Size2*)>(gNormSizeOriginal.load())(self, out);
+    if (!gThree || !gLayout3) return out;
+    auto rect = gRects[int(self->getClientSubId()) & 3];
+    if (rect.width > 0) *out = gDirection == 1 ? Size2{rect.width, 1} : Size2{1, rect.height};
+    return out;
+}
+
 static void pollTrigger() {
     gHeartbeat = nowMs();
     if (!gClientThreadId) {
@@ -1634,6 +1679,17 @@ static void pollTrigger() {
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
         applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
+        { // research: each player's interface size and HUD size, logged when they change
+            static std::string last;
+            std::string        now;
+            for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+                if (c)
+                    if (auto gui = c->getGuiData().get()) {
+                        auto n = c->getNormalizedViewportSize();
+                        now += fmt::format(" p{} scale {} norm {:.2f}x{:.2f};", int(sub) + 1, float(gui->mGuiScale), n.x, n.y);
+                    }
+            if (now != last) note("gui:{}", last = now);
+        }
         // the game's interface size over the whole window (player 1 alone), for the menus: split screen shrinks each player's
         if (auto map = client->getMinecraftGame().getClientInstanceMap(); map.size() == 1 && map.begin()->second)
             if (auto gui = map.begin()->second->getGuiData().get(); gui && float(gui->mGuiScale) > 0) gWholeGuiScale = gui->mGuiScale;
@@ -4660,6 +4716,18 @@ bool MyMod::enable() {
         return false;
     }
     IMinecraftGame& game = client->getMinecraftGame();
+    if (auto slot = findSlot(static_cast<IClientInstance*>(client.as_ptr()), &IClientInstance::calculateViewPortModifiers,
+                             "calculateViewPortModifiers")) {
+        ll::memory::hook(*slot, fn(&viewportDetour), reinterpret_cast<ll::memory::FuncPtr*>(&gViewportOriginal),
+                         ll::memory::HookPriority::Normal);
+        note("viewport at rva {:X}", reinterpret_cast<uintptr_t>(*slot) - gameBase());
+    }
+    if (auto slot = findSlot(static_cast<IClientInstance*>(client.as_ptr()), &IClientInstance::getNormalizedViewportSize,
+                             "getNormalizedViewportSize")) {
+        ll::memory::hook(*slot, fn(&normSizeDetour), reinterpret_cast<ll::memory::FuncPtr*>(&gNormSizeOriginal),
+                         ll::memory::HookPriority::Normal);
+        note("hud size at rva {:X}", reinterpret_cast<uintptr_t>(*slot) - gameBase());
+    }
     if (auto slot = findSlot(&game, &IMinecraftGame::isSplitscreenJoinEnabled, "isSplitscreenJoinEnabled"))
         gJoinFn = reinterpret_cast<uintptr_t>(*slot);
     if (auto slot = findSlot(&game, &IMinecraftGame::canAddSplitscreenSubClient, "canAddSplitscreenSubClient")) {
