@@ -29,6 +29,9 @@ Pad                                               gPads[kMaxPads];
 IGameInputDevice*                                 gDevice[kMaxPads]{}; // the device behind each pad (one reference)
 std::function<void(Pad const&, uint16_t pressed)> gOnPress;
 
+// pads XInput also sees (Xbox and pads in XInput mode, e.g. 8BitDo, GameSir): all but Switch and PlayStation pads
+bool xinputPad(uint16_t vid) { return vid != 0x057E && vid != 0x054C; }
+
 // the raw controller button that is Home, for pads whose gamepad state lacks it (-1: none known)
 // shortcut: only pads seen so far; add more as the "raw button" log lines show their Home
 int homeButton(uint16_t vid, uint16_t pid) {
@@ -90,7 +93,7 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
         my_mod::noteText("pads: reading controllers through GameInput");
         uint16_t last[kMaxPads]{};
         for (;;) {
-            // XInput's Home, by XInput pad: given to the Xbox pads (vendor 045E) in order
+            // XInput's Home, by XInput pad: given to the pads XInput sees, in order
             bool xhome[4]{};
             for (DWORD i = 0; xstate && i < 4; ++i) {
                 XINPUT_STATE s{};
@@ -115,7 +118,7 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                                 buttons |= kHome;
                             // research: which raw button a non-Xbox pad pressed (to find Home on more pads)
                             static bool rawLast[kMaxPads][64]{};
-                            for (uint32_t j = 0; j < count && gPads[i].vid != 0x045E; ++j) {
+                            for (uint32_t j = 0; j < count && !xinputPad(gPads[i].vid); ++j) {
                                 if (raw[j] && !rawLast[i][j])
                                     my_mod::noteText(fmt::format("pads: pad {} ({:04X}:{:04X}) raw button {}", i, gPads[i].vid, gPads[i].pid, j));
                                 rawLast[i][j] = raw[j];
@@ -123,8 +126,8 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                             reading->Release();
                         }
                         // shortcut: XInput pads are matched to GameInput's Xbox pads by order; wrong only with several
-                        // Xbox pads connected in a different order, which then swaps whose Home it is
-                        if (gPads[i].vid == 0x045E && xboxSeen < 4 && xhome[xboxSeen++]) buttons |= kHome;
+                        // XInput pads connected in a different order, which then swaps whose Home it is
+                        if (xinputPad(gPads[i].vid) && xboxSeen < 4 && xhome[xboxSeen++]) buttons |= kHome;
                     }
                     gPads[i].buttons = buttons;
                     pad              = gPads[i];
