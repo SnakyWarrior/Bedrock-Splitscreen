@@ -1016,6 +1016,23 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvCameraHook, ll::memory::HookPriority::Normal, Level
     if (gVvSkip == 1 && this == gFirstCamera && (gVvFrame & 1)) return;
     origin(c, ro, ci);
 }
+// research (three players): each player's interface size, from the whole screen, the safe zone and its part of the
+// screen; "guiscale3 N" makes it N for everyone while three play (0: the game's own)
+static std::atomic<int> gGuiScale3{0};
+LL_AUTO_TYPE_INSTANCE_HOOK(GuiScaleHook, ll::memory::HookPriority::Normal, GuiData, &GuiData::calculateGuiScale, float, Vec2 const& screen,
+                           Vec2 const& safe, ::cg::math::Rect<float> const& part) {
+    float r = origin(screen, safe, part);
+    auto  f = reinterpret_cast<float const*>(&part);
+    {
+        static std::set<std::string> seen;
+        static std::mutex            m;
+        auto line = fmt::format("gui scale: screen {}x{} safe {}x{} part {} {} {} {} -> {}", screen.x, screen.y, safe.x, safe.y, f[0], f[1], f[2], f[3], r);
+        std::lock_guard lock(m);
+        if (seen.insert(line).second) note("{}", line);
+    }
+    if (int forced = gGuiScale3; forced > 0 && gSplitCount == 3 && gLayout3) return float(forced);
+    return r;
+}
 // how often each GameRenderer draws a frame, logged every 5 seconds (a frozen player's renderer stops, or not)
 static std::map<void*, int> gRenderCalls;
 static std::atomic<int> gVvSwap{0}; // experiment: "vvswap 1" swaps the first two player views every other frame
@@ -1141,6 +1158,7 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "fpswap") note("fpswap: {}", gFpSwap = arg);
     if (cmd == "cloudswap") note("cloudswap: {}", gCloudSwap = arg);
     if (cmd == "layout3") note("layout3: {}", bool(gLayout3 = arg != 0));
+    if (cmd == "guiscale3") note("guiscale3: {}", gGuiScale3 = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
