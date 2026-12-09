@@ -610,6 +610,20 @@ static uintptr_t cascadeDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args
     }
     return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gCascadeOrig)(a, b, c, d, e, f, g, h, i, j, k, l);
 }
+// frameImpl's shadow pass copy at rbp+0x27a0 (made by 56670A0 from a 0x170 entry) is destroyed inline (55F62BC): when its
+// byte at +0x100 is set, the vector at +0xE8 (begin, end, capacity) is freed with the game's delete (E934B00), big blocks
+// through their aligned header. The same here, before making the copy again from another entry.
+static void dropPassCopy(char* o) {
+    if (!o[0x100]) return;
+    char* p = *reinterpret_cast<char**>(o + 0xE8);
+    if (p) {
+        size_t size = size_t(*reinterpret_cast<char**>(o + 0xF8) - p);
+        if (size >= 0x1000) p = *reinterpret_cast<char**>(p - 8), size += 0x27;
+        reinterpret_cast<void (*)(void*, size_t)>(gameBase() + 0xE934B00)(p, size);
+    }
+    std::memset(o + 0xE8, 0, 0x18);
+    o[0x100] = 0;
+}
 // first-person player shadow pass (BB600D0, called at 55F5D5D): BB44450 builds one 0x170 entry per view (from view +0x390)
 // into frameImpl's list at rbp+0x13e8, but frameImpl hands every pass the first one, player 1's. In player 2's pass, swap
 // in the 2nd entry: 8th arg is frameImpl's copy of it (copy ctor 56674C0, dtor 56676B0), 6th arg = &rbp[0x28d0].
@@ -628,7 +642,7 @@ static uintptr_t fpPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8
         // and frameImpl's other copy (rbp+0x27a0, made at 55F5C94 from the first entry), which still centred it on player 1
         if (gFpSwap >= 1) {
             auto copy2 = reinterpret_cast<void (*)(char*, char*)>(gameBase() + 0x56670A0);
-            dtor(Args8(rbp + 0x27a0)), copy2(rbp + 0x27a0, beg + pass * 0x170);
+            dropPassCopy(rbp + 0x27a0), copy2(rbp + 0x27a0, beg + pass * 0x170);
         }
         *reinterpret_cast<uint16_t*>(rbp + 0x28c8) = std::max<uint16_t>(*reinterpret_cast<uint16_t*>(beg + pass * 0x170 + 0xc), 1);
     }
@@ -649,8 +663,7 @@ static uintptr_t cloudPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Ar
     if (size_t pass = size_t(gCascListCall - 1); gCloudSwap && gVvTwice == 9 && pass >= 1 && pass < n && reinterpret_cast<char*>(i) == beg) {
         char* mine = beg + pass * 0x170;
         auto  copy = reinterpret_cast<void (*)(Args8, char*)>(gameBase() + 0x56670A0);
-        auto  dtor = reinterpret_cast<void (*)(Args8)>(gameBase() + 0x56676B0);
-        dtor(f), copy(f, mine);
+        dropPassCopy(reinterpret_cast<char*>(f)), copy(f, mine);
         *reinterpret_cast<uint16_t*>(rbp + 0x28c8) = std::max<uint16_t>(*reinterpret_cast<uint16_t*>(mine + 0xc), 1);
         i = Args8(mine);
     }
