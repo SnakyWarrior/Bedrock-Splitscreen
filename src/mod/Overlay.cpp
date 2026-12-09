@@ -336,14 +336,12 @@ void drawMenu(Open const& open, float windowW, float windowH, int column, int co
         content = std::max(content, h);
     }
     int   heightT = kTitle + (m.tabs.size() > 1 ? kTabs : 0) + kPad + content + kFooter;
-    // the game's own interface size, smaller (just enough) only when the whole window cannot fit it: a player's part too small for
-    // it lets the menu reach over its edges (centred on that part, kept inside the window)
-    float fit = std::min(windowH * 0.94f / heightT, windowW * 0.96f / kWidth);
-    float t   = std::min(std::max(1.f, std::round(m.scale)), fit); // only as much smaller as it must be
+    // the game's interface size for the whole window, smaller (just enough) only when its player's part cannot fit it
+    float fit = std::min(H * 0.94f / heightT, W * 0.96f / kWidth);
+    float t   = std::min(std::max(1.f, std::round(m.scale)), fit);
     gT        = t;
     float pw = kWidth * t, ph = heightT * t;
-    float x0 = std::round(std::clamp(X + (W - pw) / 2, 3 * t, std::max(3 * t, windowW - pw - 3 * t)));
-    float y0 = std::round(std::clamp(Y + (H - ph) / 2, 3 * t, std::max(3 * t, windowH - ph - 3 * t)));
+    float x0 = X + std::round((W - pw) / 2), y0 = Y + std::round((H - ph) / 2);
     float body = 8 * t, tagSize = 7 * t;
     auto  dl   = ImGui::GetForegroundDrawList();
 

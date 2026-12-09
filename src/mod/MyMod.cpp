@@ -1555,6 +1555,14 @@ static void pollTrigger() {
     bool        f9        = (GetAsyncKeyState(VK_F9) & 0x8000) && pid == GetCurrentProcessId();
     if (f9 && !f9WasDown && client) dumpPlayers(client->getMinecraftGame());
     f9WasDown = f9;
+    // Esc closes player 1's menu (keyboard and mouse belong to player 1; the game ignores them while the menu is open)
+    static bool escWasDown = false;
+    bool        esc        = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) && pid == GetCurrentProcessId();
+    if (esc && !escWasDown && client)
+        if (auto map = client->getMinecraftGame().getClientInstanceMap(); map.contains(SubClientId::PrimaryClient))
+            if (auto first = map.at(SubClientId::PrimaryClient))
+                if (int pad = padOfController(first->getControllerId()); pad >= 0 && overlay::isOpen(pad)) overlay::press(pad, pads::kB);
+    escWasDown = esc;
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
         applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
