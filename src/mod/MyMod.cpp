@@ -1742,7 +1742,9 @@ static void pollTrigger() {
                 if (c)
                     if (auto gui = c->getGuiData().get()) {
                         auto n = c->getNormalizedViewportSize();
-                        now += fmt::format(" p{} scale {} norm {:.2f}x{:.2f};", int(sub) + 1, float(gui->mGuiScale), n.x, n.y);
+                        auto d = reinterpret_cast<float const*>(&gui->mScreenSizeData);
+                        now += fmt::format(" p{} scale {} norm {:.2f}x{:.2f} sizes {} {} {} {} {} {};", int(sub) + 1, float(gui->mGuiScale), n.x, n.y,
+                                           d[0], d[1], d[2], d[3], d[4], d[5]);
                     }
             if (now != last) note("gui:{}", last = now);
         }
