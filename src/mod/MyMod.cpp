@@ -1488,6 +1488,7 @@ static void watchdog() {
     }
 }
 
+static float gWholeGuiScale = 0; // the game's interface size with the whole window (pollTrigger)
 static void pollTrigger() {
     gHeartbeat = nowMs();
     if (!gClientThreadId) {
@@ -1557,6 +1558,9 @@ static void pollTrigger() {
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
         applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
+        // the game's interface size over the whole window (player 1 alone), for the menus: split screen shrinks each player's
+        if (auto map = client->getMinecraftGame().getClientInstanceMap(); map.size() == 1 && map.begin()->second)
+            if (auto gui = map.begin()->second->getGuiData().get(); gui && float(gui->mGuiScale) > 0) gWholeGuiScale = gui->mGuiScale;
         // a controller whose player is in the world is not joining any more (Start asks again once it is free)
         for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
             if (c && !gJoiningPad.empty()) gJoiningPad.erase(padOfController(c->getControllerId()));
@@ -4090,9 +4094,10 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
     menu.title = tr("splitscreen.title.menu");
     // a controller joining gets only the players (and 10 s to choose); a player its Players and Settings tabs
     menu.tabs  = {{tr("splitscreen.header.players"), {}}, {tr("splitscreen.header.settings"), {}}};
-    // as large as the game's own interface on that player's part of the screen (player 1's for a joining controller)
+    // as large as the game's own interface with the whole window (split screen makes each player's smaller)
     if (auto it = clients.find(SubClientId(std::max(who, 0))); it != clients.end() && it->second)
-        if (auto gui = it->second->getGuiData().get(); gui && float(gui->mGuiScale) > 0) menu.scale = gui->mGuiScale;
+        if (auto gui = it->second->getGuiData().get(); gui && float(gui->mGuiScale) > 0)
+            menu.scale = std::max(float(gui->mGuiScale), gWholeGuiScale); // the whole window's size: the overlay shrinks it if it cannot fit
     if (who >= 0) { // on that player's own part of the screen
         float right = 0, bottom = 0;
         for (auto& [sub, c] : clients)
