@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-09
+
+Vibrant Visuals in split screen, and controllers read the way the game reads them.
+
+### Added
+
+- **Vibrant Visuals in split screen**, for 2 to 4 players: every player gets their own first-person shadow, water and sky lighting, and water caustics no longer flicker while a player is paused. With 3 or 4 players the game's reflections are turned off while they play (they come back when fewer play), so the picture fits in what the renderer can draw.
+- **Home on a Switch Pro controller** (and pads in Switch mode) opens the menus, like the Xbox and PS buttons.
+- **Home on a controller that is not playing** opens Choose your player, like Start.
+- **Button pictures for your controller**: the menu's hints show PlayStation, Switch or Xbox buttons, depending on the controller that moves it.
+
+### Changed
+
+- **Controllers are read through GameInput, like the game itself**, so every controller the game takes can move the mod's menus, Switch and PlayStation pads included.
+- The old menus made of the game's forms are gone; every controller uses the new menu.
+
+### Fixed
+
+- Closing the Microsoft sign-in window of **Login with Xbox** no longer adds a local player: the controller stays out and can ask again.
+- Vibrant Visuals no longer turns itself on when a second player joins with normal graphics.
+- No crash when the game drops Vibrant Visuals with 3 or more players.
+
 ## [2.0.0] - 2026-12-04
 
 Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every player with their own Microsoft account.
@@ -156,7 +178,9 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/SplitScreenMod/compare/v1.4.0...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.1.0...HEAD
+[2.1.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.0.0...v2.1.0
+[2.0.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v1.4.0...v2.0.0
 [1.4.0]: https://github.com/SnakyWarrior/SplitScreenMod/compare/v1.3.0...v1.4.0
 [1.3.0]: https://github.com/SnakyWarrior/SplitScreenMod/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/SnakyWarrior/SplitScreenMod/compare/v1.1.1...v1.2.0

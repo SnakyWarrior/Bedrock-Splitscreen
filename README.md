@@ -13,11 +13,12 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 ## Features
 
 - **Choose who plays.** Press Start on a free controller: a **Choose your player** menu opens at once, even while the game is paused (the world keeps running). Pick a saved local player (each keeps their own inventory), a Microsoft account, **Login with Xbox**, or a player already playing to take them over. The menu closes by itself after 10 seconds; the countdown is next to the title.
-- **A menu of its own, in the game's Ore UI look.** Press **Home** (the Xbox / PS button) on a playing controller: the Split screen menu opens on that player's part of the screen, with a **Players** and a **Settings** tab (LB / RB). Pick a player to swap places, the red X to remove them, the red controller button to take player 1's controller away, or the layout (top and bottom or side by side).
+- **A menu of its own, in the game's Ore UI look.** Press **Home** (the Xbox / PS / Switch button) on a playing controller: the Split screen menu opens on that player's part of the screen, with a **Players** and a **Settings** tab (LB / RB). Pick a player to swap places, the red X to remove them, the red controller button to take player 1's controller away, or the layout (top and bottom or side by side).
 - **Every controller its own menu.** Only the controller that opened a menu moves it, and its player stands still meanwhile. Several players can have their menu open at the same time.
 - **Looks like the game.** The menu is drawn from the game's own Ore UI pictures and fonts, pixel for pixel at the game's interface scale. Your own row looks pressed and shows the map arrow, the other players the square marker of the locator bar, each in their colour in the game.
 - **The first controller is player 1's.** It works in the menus and in the world as in the game. To use it for another player, press the red controller button next to player 1 in the Split screen menu: it then waits for Start to choose who plays with it. When you leave the world it goes back to player 1, so it works in the main menu again.
 - **One controller per player.** A controller that reconnects can pick up the player who lost theirs. A player whose controller stays disconnected for 20 seconds leaves; the game's "Controller lost connection" prompt counts down the seconds.
+- **Vibrant Visuals for 2-4 players.** Every player gets their own shadows and lighting. With 3 or 4 players the game's reflections are off while they play.
 - **In your language.** The menus follow the game's language: English, Greek, Chinese (simplified and traditional), Japanese, Korean, German, French, Spanish, Portuguese, Russian, Ukrainian, Italian, Polish and Turkish.
 - **Every player with their own Microsoft account.** Players 2-4 can sign in with their own account from the player menu and play as themselves: their own gamertag, their own character in the world (inventory and progress), their own Dressing Room look and purchases, as if they joined from another device. The 4 local players stay available next to the accounts.
 - **Each game instance with its own account, apart from the Xbox app.** With `"ownAccount": true`, player 1 signs in with an account that belongs to this game instance only. The Xbox app's account is not used or changed, so every LeviLauncher instance can run with a different account at the same time.
@@ -61,7 +62,7 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 1. Start the game and enter a world (with keyboard and mouse, or a controller).
 2. Press Start on another controller. **Choose your player** opens: pick who plays with that controller.
 3. Repeat for players 3 and 4.
-4. Press **Home** (the Xbox / PS button) on a player's controller to open the Split screen menu: change the layout, swap or remove players. LB / RB switch tabs, A picks, B closes.
+4. Press **Home** (the Xbox / PS / Switch button) on a player's controller to open the Split screen menu: change the layout, swap or remove players. LB / RB switch tabs, A picks, B closes.
 
 To leave, press the red X next to the player in the Split screen menu, or unplug or switch off that controller: the "Controller lost connection" prompt counts down, and after 20 seconds the player is removed. Plug a controller back in before that to pick up the player again.
 
