@@ -412,7 +412,7 @@ static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
 static std::atomic<int>   gNorm3{1};
 static std::atomic<int>   gVp3{7};
-static std::atomic<int>   gFix3{1}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
+static std::atomic<int>   gFix3{5}; // "fix3 mask": 1 viewport after the game's sizing, 2 screen size data too (see sizeDetour)
 static std::atomic<int>   gVpp3{15};
 static std::atomic<int>   gVpi3{0};
 static std::atomic<int>   gSsd3{0}; // research "ssd3 N" (see pollTrigger)
@@ -1612,6 +1612,12 @@ static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint6
         std::lock_guard lock(m);
         if (seen.insert(line).second) note("{}", line);
     }
+    // the game's pass for the empty fourth quarter (88891D) draws over the bottom right, where player 3 now is:
+    // shrink it to the window's last pixel
+    if (count == 4 && gSplitCount == 3 && gLayout3 && gFix3 & 4 && uintptr_t(_ReturnAddress()) - gameBase() == 0x88891D) {
+        *out = {0.999f, 0.999f, 0.001f, 0.001f};
+        return out;
+    }
     if (count != 3 || !gLayout3) return out;
     gDirection = direction;
     if (gGameRects) return out; // the game's own sizing runs with its quarters (see sizeDetour)
@@ -1683,13 +1689,14 @@ static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* sa
     ViewRect r = slot == 0   ? (vertical ? ViewRect{0, 0, 0.5f, 1} : ViewRect{0, 0, 1, 0.5f})
                : vertical    ? ViewRect{0.5f, slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f}
                              : ViewRect{slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f, 0.5f};
-    info.size->x = W * r.width, info.size->y = H * r.height;
-    info.offset->x = W * r.x, info.offset->y = H * r.y;
+    // whole pixels, as the game's own sizing gives
+    info.size->x = std::floor(W * r.width), info.size->y = std::floor(H * r.height);
+    info.offset->x = std::floor(W * r.x), info.offset->y = std::floor(H * r.y);
     self->setViewportInfo(info);
     if (gFix3 & 2)
         if (auto gui = self->getGuiData().get()) {
             float scale = gui->mGuiScale > 0 ? float(gui->mGuiScale) : 1.f;
-            float d[6]{W, H, info.size->x, info.size->y, info.size->x / scale, info.size->y / scale};
+            float d[6]{W, H, info.size->x, info.size->y, std::floor(info.size->x / scale), std::floor(info.size->y / scale)};
             reinterpret_cast<void (*)(void*, float const*)>(gameBase() + 0xE96F30)(gui, d);
         }
     static std::set<std::string> seen;
