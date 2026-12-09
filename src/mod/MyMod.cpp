@@ -1557,15 +1557,13 @@ struct ViewRect {
 };
 using ViewportFn = ViewRect* (*)(void*, ViewRect*, SubClientId, uint64_t, int);
 static std::atomic<ll::memory::FuncPtr> gViewportOriginal = nullptr; // read on the render thread
-static std::atomic_bool                 gThree{false};              // the last layout asked for was for three players
 static std::atomic<int>                 gDirection{0};
 static ViewRect                         gRects[4]{};                // each player's part with three players
 
 static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint64_t count, int direction) {
     reinterpret_cast<ViewportFn>(gViewportOriginal.load())(self, out, id, count, direction);
-    gThree     = count == 3;
-    gDirection = direction;
     if (count != 3 || !gLayout3) return out;
+    gDirection = direction;
     // which player is which, from the game's quarter: top-left, top-right, bottom-left
     int  slot     = out->y >= 0.5f ? 2 : out->x >= 0.5f ? 1 : 0;
     bool vertical = direction == 1;
@@ -1592,7 +1590,8 @@ struct Size2 {
 static std::atomic<ll::memory::FuncPtr> gNormSizeOriginal = nullptr;
 static Size2* normSizeDetour(IClientInstance* self, Size2* out) {
     reinterpret_cast<Size2* (*)(IClientInstance*, Size2*)>(gNormSizeOriginal.load())(self, out);
-    if (!gThree || !gLayout3) return out;
+    // three players by the game's own count (some viewport requests use another count, which made the HUD flicker)
+    if (gSplitCount != 3 || !gLayout3) return out;
     // every part is half the window across the split axis: player 1's half, the others' quarters (their HUD was laid
     // out at half their width when they kept the game's 0.5 x 0.5)
     *out = gDirection == 1 ? Size2{0.5f, 1} : Size2{1, 0.5f};
