@@ -4283,7 +4283,8 @@ static void askToJoin(IMinecraftGame& game, int controller) {
 static void homePressed(pads::Pad pad) {
     int  controller = controllerOfPad(pad);
     auto client     = ll::service::getClientInstance();
-    if (!client || controller < 0 || !ll::service::getLevel()) return;
+    if (!client || !ll::service::getLevel()) return;
+    if (controller < 0) return note("menu: Home on pad {} ({:04X}:{:04X}), which the game has no controller slot for", pad.index, pad.vid, pad.pid);
     for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
         if (c && c->getControllerId() == controller) return openPlayersMenu(controller, pad.index, int(sub), 0, -1);
     note("menu: Home on controller {}, which is not playing", controller);

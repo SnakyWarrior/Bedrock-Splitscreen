@@ -801,7 +801,7 @@ void press(int pad, uint16_t b) {
         if ((b & (pads::kLeft | pads::kRight)) && focusable(m, o.focus) && !rows[o.focus].square.empty())
             o.focusSquare = (b & pads::kRight) != 0;
         if (b & pads::kA && focusable(m, o.focus)) tab = m.tab, row = o.focus, square = o.focusSquare;
-        else if (!(b & pads::kB)) return;
+        else if (!(b & (pads::kB | pads::kHome))) return; // B or Home closes it
         fire = std::move(o.pick);
         gOpen.erase(it);
     }
