@@ -629,6 +629,28 @@ static uintptr_t fpPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8
     }
     return orig(a, b, c, d, e, f, g, h, i, j);
 }
+// cloud shadow pass (BB640D0, called at 55F60CA): the same as the first-person one, from frameImpl's list at rbp+0x1400 (0x170
+// per view; frameImpl itself indexes it by view at 55F9A1D) but handed the first entry, so every player got player 1's cloud
+// shadow. In player k's pass: its own entry as the 9th arg, and frameImpl's copy at rbp+0x27a0 (6th arg) made again from it.
+static ll::memory::FuncPtr gCloudPassOrig;
+static std::atomic<int>    gCloudSwap{1}; // "cloudswap 0|1"
+static uintptr_t cloudPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h, Args8 i, Args8 j) {
+    auto orig = reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gCloudPassOrig);
+    if (uintptr_t(_ReturnAddress()) - gameBase() != 0x55F60CF) return orig(a, b, c, d, e, f, g, h, i, j);
+    char*  rbp = reinterpret_cast<char*>(f) - 0x27a0;
+    char*  beg = *reinterpret_cast<char**>(rbp + 0x1400);
+    size_t n   = size_t(*reinterpret_cast<char**>(rbp + 0x1408) - beg) / 0x170;
+    { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("cloud shadow pass {} entries {}", gCascListCall, n)]++; }
+    if (size_t pass = size_t(gCascListCall - 1); gCloudSwap && gVvTwice == 9 && pass >= 1 && pass < n && reinterpret_cast<char*>(i) == beg) {
+        char* mine = beg + pass * 0x170;
+        auto  copy = reinterpret_cast<void (*)(Args8, char*)>(gameBase() + 0x56670A0);
+        auto  dtor = reinterpret_cast<void (*)(Args8)>(gameBase() + 0x56676B0);
+        dtor(f), copy(f, mine);
+        *reinterpret_cast<uint16_t*>(rbp + 0x28c8) = std::max<uint16_t>(*reinterpret_cast<uint16_t*>(mine + 0xc), 1);
+        i = Args8(mine);
+    }
+    return orig(a, b, c, d, e, f, g, h, i, j);
+}
 // experiment "vvtwice 5": frameImpl builds its shadow cascade list (BB4A800, call at 55F5A22) from views[0]'s cascades only, while
 // BB44450 already made a shadow draw entry for every view's cascade. Hand BB4A800 the cascades of all views, back to back.
 static ll::memory::FuncPtr gCascListOrig;
@@ -1098,6 +1120,7 @@ static void runTrigger(std::string const& cmd, int arg) {
         note("gfxdump: settings vt {:X}:{}", uintptr_t(v) - gameBase(), line);
     }
     if (cmd == "fpswap") note("fpswap: {}", gFpSwap = arg);
+    if (cmd == "cloudswap") note("cloudswap: {}", gCloudSwap = arg);
     if (cmd == "fpskip") note("fpskip: {}", gFpSkip = arg);
     if (cmd == "vvtwice") note("vvtwice: {}", gVvTwice = arg);
     if (cmd == "vvorigin") note("vvorigin: {}", gVvOrigin = arg);
@@ -4694,6 +4717,8 @@ bool MyMod::enable() {
                      &gCascListOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBB600D0), reinterpret_cast<ll::memory::FuncPtr>(&fpPassDetour),
                      &gFpPassOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBB640D0), reinterpret_cast<ll::memory::FuncPtr>(&cloudPassDetour),
+                     &gCloudPassOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x567BC30), reinterpret_cast<ll::memory::FuncPtr>(&mat4Detour),
                      &gMat4Orig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x567ADB0), reinterpret_cast<ll::memory::FuncPtr>(&vec4Detour),
