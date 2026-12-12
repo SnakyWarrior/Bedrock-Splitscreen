@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-12
+
+Every player sets how big their own HUD and menus are.
+
+### Added
+
+- **Interface size** (Split screen menu > Settings): split screen makes the interface small, so each player can make their own **HUD** and **Menus** bigger with - and +, from 0 (the game's size) to +4, never bigger than the interface of one player with the whole window. Saved for the next time.
+
+### Changed
+
+- **Choose your screen**: a player you push out of the way keeps half of the window whenever a half is free, instead of shrinking to a quarter.
+
+### Fixed
+
+- **Settings and the other new-style menus of players 2 to 4** fill their own part of the screen: they were drawn with player 1's interface size, so they came out too small or too large when the sizes differed.
+
 ## [2.3.0] - 2026-12-12
 
 Choose your own part of the screen, and three players fill the whole window.
@@ -214,7 +230,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.0.0...v2.1.0

@@ -34,7 +34,7 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 
 ![Split screen menu, Players](docs/menu-players.png)
 
-**The Settings tab** (RB): the split screen layout:
+**The Settings tab** (RB): choose your part of the screen, and how big your own HUD and menus are (- and +):
 
 ![Split screen menu, Settings](docs/menu-settings.png)
 
@@ -91,6 +91,7 @@ The mod writes `config.json` next to itself the first time it runs:
 ```
 
 - `askAccount`: `true` shows the Windows Xbox sign-in window every time the game starts, so you can pick the account (it must own Minecraft). `false` keeps the Xbox app's account.
+- `uiSize1` to `uiSize4`, `menuSize1` to `menuSize4`: each player's HUD and menu size, 0 to 4 steps bigger than the game's (set in the Split screen menu).
 - `ownAccount`: `true` signs player 1 in with a Microsoft account of this game instance only, not the Xbox app's (which all instances share), so each LeviLauncher instance can have its own account. Without a saved account the game starts signed out: press **Sign In** in the main menu to open a Microsoft sign-in window inside the game (or, if WebView2 isn't installed, a code to enter at microsoft.com/link). The account is saved in `account.json` next to the mod (it holds a sign-in token: do not share it; delete the file to sign in with another account). The game then uses that account's Xbox id, gamertag and tokens for Realms, friends, PlayFab and the profile; the Xbox app's account is not touched.
 
 To change the account while the game runs, outside a world: Settings > Profile > **Sign out** (or **Switch accounts**). The mod shows these buttons, which the game hides on Windows, and the Windows sign-in window appears when the game signs in again.
