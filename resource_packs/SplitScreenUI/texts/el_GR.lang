@@ -10,3 +10,6 @@ splitscreen.done=Τέλος
 splitscreen.loginXbox=Σύνδεση με Xbox
 splitscreen.tag.noController=Χωρίς χειριστήριο
 splitscreen.lost.leaves=Ο παίκτης φεύγει σε %s δ.
+splitscreen.header.uisize=Μέγεθος interface
+splitscreen.uisize.hud=HUD
+splitscreen.uisize.menus=Μενού

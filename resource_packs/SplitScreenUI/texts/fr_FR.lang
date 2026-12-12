@@ -10,3 +10,6 @@ splitscreen.done=Terminé
 splitscreen.loginXbox=Connexion avec Xbox
 splitscreen.tag.noController=Pas de manette
 splitscreen.lost.leaves=Le joueur part dans %s s.
+splitscreen.header.uisize=Taille de l'interface
+splitscreen.uisize.hud=HUD
+splitscreen.uisize.menus=Menus

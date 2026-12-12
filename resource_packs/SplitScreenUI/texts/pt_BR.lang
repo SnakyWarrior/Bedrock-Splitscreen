@@ -10,3 +10,6 @@ splitscreen.done=Concluído
 splitscreen.loginXbox=Entrar com Xbox
 splitscreen.tag.noController=Sem controle
 splitscreen.lost.leaves=O jogador sai em %s s.
+splitscreen.header.uisize=Tamanho da interface
+splitscreen.uisize.hud=HUD
+splitscreen.uisize.menus=Menus

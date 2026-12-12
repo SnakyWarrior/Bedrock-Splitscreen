@@ -412,7 +412,7 @@ static std::string accountMsaId(uint64_t xuid) {
 
 static void armWatch();
 static void joinAs(IMinecraftGame& game, int controllerId, int sub);
-static void openPlayersMenu(int controller, int pad, int who, int tab, int focus);
+static void openPlayersMenu(int controller, int pad, int who, int tab, int focus, bool focusSquare = false);
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
@@ -486,16 +486,30 @@ static bool arrangedPart(int sub, Part& out) {
     resolveCells(present, cells);
     return out = partOf(cells[sub]), true;
 }
+// A player `who` pushed out of (part of) a half gets a whole half back while one is free: of the same shape if it can
+static constexpr void keepHalves(int const (&before)[4], int (&cells)[4], int who) {
+    for (int x = 0; x < 4; ++x) {
+        if (x == who || std::popcount(unsigned(before[x])) != 2 || std::popcount(unsigned(cells[x])) == 2) continue;
+        int others = 0;
+        for (int i = 0; i < 4; ++i) others |= i == x ? 0 : cells[i];
+        int shape = before[x] == kHalves[0] || before[x] == kHalves[1] ? 0 : 2; // tall halves first, or wide ones
+        for (int s : {shape, shape + 1, shape ^ 2, (shape ^ 2) + 1})
+            if (!(kHalves[s] & others)) { cells[x] = kHalves[s]; break; }
+    }
+}
 // The picker's moves on `cells` (players' cells). `who` takes quarter `q`: who had it gets one of `who`'s old quarters
-// (or, with a half, keeps its other quarter); the rest of `who`'s old part stays black.
-static void takeQuarter(int (&cells)[4], int who, int q) {
+// (or, with a half, see keepHalves); the rest of `who`'s old part stays black.
+static constexpr void takeQuarter(int (&cells)[4], int who, int q) {
+    int before[4]{cells[0], cells[1], cells[2], cells[3]};
     int old = cells[who], bit = 1 << q;
     cells[who] = bit;
     for (int x = 0; x < 4; ++x)
         if (x != who && cells[x] & bit) cells[x] = cells[x] != bit ? cells[x] & ~bit : old & -old;
+    keepHalves(before, cells, who);
 }
-// `who` takes a half: anyone there keeps what is left of its part, or moves to a free quarter next to it
-static void takeHalf(int (&cells)[4], int who, int half) {
+// `who` takes a half: anyone there moves to a free half, else keeps what is left of its part or a free quarter next to it
+static constexpr void takeHalf(int (&cells)[4], int who, int half) {
+    int before[4]{cells[0], cells[1], cells[2], cells[3]};
     cells[who] = half;
     for (int x = 0; x < 4; ++x) {
         if (x == who || !(cells[x] & half)) continue;
@@ -511,7 +525,17 @@ static void takeHalf(int (&cells)[4], int who, int half) {
                 if (y != who && std::popcount(unsigned(cells[y])) == 2) pick = std::countr_zero(unsigned(cells[y])), cells[y] &= ~(1 << pick);
         if (pick >= 0) cells[x] = 1 << pick;
     }
+    keepHalves(before, cells, who);
 }
+static_assert([] { // quarters: 1 top left, 2 top right, 4 bottom left, 8 bottom right
+    auto is = [](int const (&c)[4], int a, int b, int d) { return c[0] == a && c[1] == b && c[2] == d; };
+    int  swap[4]{0b0011, 0b1100}, turn[4]{0b0011, 0b1100}, quarter[4]{0b0011, 0b1100}, three[4]{0b0011, 0b0100, 0b1000};
+    takeHalf(swap, 0, 0b1100);   // two players, onto the other's half: they trade halves
+    takeHalf(turn, 0, 0b0101);   // to the left half: the other takes the right one
+    takeQuarter(quarter, 0, 2);  // to a quarter of the other's half: the other moves to the free half
+    takeQuarter(three, 1, 0);    // three players, no half is free: the pushed one keeps its other quarter
+    return is(swap, 0b1100, 0b0011, 0) && is(turn, 0b0101, 0b1010, 0) && is(quarter, 0b0100, 0b0011, 0) && is(three, 0b0010, 0b0001, 0b1000);
+}());
 // A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
 template <class Clients>
 static bool playerArea(Clients const& clients, int who, float (&area)[4]) {
@@ -1170,6 +1194,14 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvCameraHook, ll::memory::HookPriority::Normal, Level
 // research (three players): each player's interface size, from the whole screen, the safe zone and its part of the
 // screen; "guiscale3 N" makes it N for everyone while three play (0: the game's own)
 static std::atomic<int> gGuiScale3{0};
+// Settings > Interface size, each player's own, [0] for the HUD and [1] for menus: that many steps bigger than the
+// game's while several play, never bigger than one player's with the whole window ("uiSize1".."uiSize4" and
+// "menuSize1".."menuSize4" in config.json). The game has one size per player: it changes as a menu opens or closes.
+constexpr int            kUiBiggest = 4;
+constexpr char const*    kUiSizeKey[2]{"uiSize", "menuSize"};
+static std::atomic<int>  gUiBigger[2][4]{};
+static std::atomic<bool> gUiInMenu[4]{}; // the player's top screen is not the HUD (pollTrigger)
+static float            gWholeGuiScale = 0; // the game's interface size with the whole window (pollTrigger)
 static Vec2             gLastScreen{}, gLastSafe{};
 static int              gNudgeWindow = 0; // steps left of the window size nudge (client thread) // the whole screen and safe zone the game last sized an interface for
 LL_AUTO_TYPE_INSTANCE_HOOK(GuiScaleHook, ll::memory::HookPriority::Normal, GuiData, &GuiData::calculateGuiScale, float, Vec2 const& screen,
@@ -1185,15 +1217,38 @@ LL_AUTO_TYPE_INSTANCE_HOOK(GuiScaleHook, ll::memory::HookPriority::Normal, GuiDa
         reinterpret_cast<float*>(&half)[gDirection == 1 ? 3 : 2] = 1;
         r = origin(screen, safe, half);
     }
+    if (int forced = gGuiScale3; forced > 0 && gSplitCount == 3 && gLayout3) return float(forced);
+    int more = 0;
+    for (int i = 0; i < 4; ++i)
+        if (gGuiBySub[i].load() == this) more = gUiBigger[gUiInMenu[i]][i];
+    if (more > 0 && (f[2] < 1 || f[3] < 1)) {
+        // the game's own sizing with the whole window as the part still gives a quarter's size (it uses this GuiData's)
+        r += float(more);
+        if (gWholeGuiScale > 0) r = std::min(r, gWholeGuiScale);
+    }
     {
         static std::set<std::string> seen;
         static std::mutex            m;
-        auto line = fmt::format("gui scale: screen {}x{} safe {}x{} part {} {} {} {} -> {}", screen.x, screen.y, safe.x, safe.y, f[0], f[1], f[2], f[3], r);
+        auto line = fmt::format("gui scale: screen {}x{} safe {}x{} part {} {} {} {} -> {} (bigger {})", screen.x, screen.y, safe.x, safe.y, f[0], f[1], f[2], f[3], r, more);
         std::lock_guard lock(m);
         if (seen.insert(line).second) note("{}", line);
     }
-    if (int forced = gGuiScale3; forced > 0 && gSplitCount == 3 && gLayout3) return float(forced);
     return r;
+}
+// One player's interface is sized again at once: the game's own per-player sizing (65AAA00), then every open screen is
+// laid out for the new size (client thread)
+static void resizeInterface(IClientInstance& c) {
+    if (gLastScreen.x <= 0) return;
+    reinterpret_cast<void (*)(void*, Vec2 const*, Vec2 const*)>(gameBase() + 0x65AAA00)(&c, &gLastScreen, &gLastSafe);
+    auto gui = c.getGuiData().get();
+    if (!gui) return;
+    auto layOut = [&](ISceneStack* stack) {
+        if (!stack) return;
+        for (auto& el : *static_cast<SceneStack*>(stack)->mScreenStack)
+            if (auto scene = static_cast<std::shared_ptr<AbstractScene>&>(el.mScene)) scene->setSize(gui->mScreenSizeData);
+    };
+    layOut(c.getClientSceneStack().get());
+    if (c.getClientSubId() == SubClientId::PrimaryClient) layOut(&c.getMainSceneStackInterface());
 }
 // how often each GameRenderer draws a frame, logged every 5 seconds (a frozen player's renderer stops, or not)
 static std::map<void*, int> gRenderCalls;
@@ -1845,7 +1900,6 @@ static void watchdog() {
     }
 }
 
-static float gWholeGuiScale = 0; // the game's interface size with the whole window (pollTrigger)
 // ---- Three players: the game lays out quarters and leaves one black. Player 1 gets that half of the screen (the
 // whole top when top and bottom, the whole left side by side); players 2 and 3 share the other half. ----
 // IClientInstance::calculateViewPortModifiers, hooked at the function itself (the HUD calls it directly). Instance
@@ -2084,6 +2138,20 @@ static uintptr_t uiPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8
     *slot     = was;
     return r;
 }
+// Ore UI's OreUI::View::render (52CDD40) draws its page as wide as its pixels / the shared context's interface size, which
+// was player 1's: another player's page came out smaller or larger than its part. Same swap.
+static ll::memory::FuncPtr gOreRenderOriginal = nullptr;
+static void oreRenderDetour(uintptr_t view, uintptr_t ctx) {
+    auto  call = [&] { reinterpret_cast<void (*)(uintptr_t, uintptr_t)>(gOreRenderOriginal)(view, ctx); };
+    auto  slot = reinterpret_cast<void**>(ctx + 0xA0);
+    int   who  = *reinterpret_cast<uint8_t*>(ctx + 0x74);
+    void* own  = who < 4 ? gGuiBySub[who].load() : nullptr;
+    if (!own || *slot == own) return call();
+    void* was = *slot;
+    *slot     = own;
+    call();
+    *slot = was;
+}
 static void uiProjDetour(uintptr_t ctx) {
     auto call = [&] { reinterpret_cast<void (*)(uintptr_t)>(gUiProjOriginal)(ctx); };
     if (!gCtxGui || !ctx) return call();
@@ -2223,6 +2291,12 @@ static void pollTrigger() {
             if (playerArea(client->getMinecraftGame().getClientInstanceMap(), it->second, area)) overlay::moveTo(it->first, area);
             ++it;
         }
+    if (client) // a menu opened or closed: that player's interface takes the size of menus, or the HUD's
+        for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+            if (int i = int(sub); c && i >= 0 && i < 4) {
+                bool menu = !c->getTopScreenName().starts_with("hud");
+                if (gUiInMenu[i].exchange(menu) != menu && gSplitCount > 1 && gUiBigger[0][i] != gUiBigger[1][i]) resizeInterface(*c);
+            }
     if (++tick % 20 == 0 && client) {
         checkControllers(client->getMinecraftGame()); // once a second
         applyReflections(int(client->getMinecraftGame().getClientInstanceMap().size())); // back on once players left
@@ -2347,6 +2421,33 @@ static bool configFlag(char const* name) {
     if (colon == std::string::npos) return false;
     auto value = text.find_first_not_of(" \t\r\n", colon + 1);
     return value != std::string::npos && text.compare(value, 4, "true") == 0;
+}
+static int configInt(char const* name, int otherwise) {
+    std::ifstream in(MyMod::getInstance().getSelf().getModDir() / "config.json");
+    std::string   text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    auto          at = text.find(std::string("\"") + name + "\"");
+    if (at == std::string::npos) return otherwise;
+    auto colon = text.find(':', at);
+    return colon == std::string::npos ? otherwise : std::atoi(text.c_str() + colon + 1);
+}
+// writes "name": value into config.json, keeping the rest of the file as it is
+static void setConfigInt(char const* name, int value) {
+    auto        file = MyMod::getInstance().getSelf().getModDir() / "config.json";
+    std::string text;
+    {
+        std::ifstream in(file);
+        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    auto key = std::string("\"") + name + "\"";
+    if (auto at = text.find(key); at != std::string::npos) {
+        auto from = text.find(':', at) + 1, to = text.find_first_of(",}\r\n", from);
+        text.replace(from, to - from, fmt::format(" {}", value));
+    } else if (auto end = text.rfind('}'); end != std::string::npos) {
+        auto last = text.find_last_not_of(" \t\r\n", end - 1); // the end of the last value, or the '{'
+        bool empty = last == std::string::npos || text[last] == '{';
+        text.insert(empty ? end : last + 1, fmt::format(fmt::runtime(empty ? "  {}: {}\n" : ",\n  {}: {}"), key, value));
+    } else text = fmt::format("{{\n  {}: {}\n}}\n", key, value);
+    std::ofstream(file, std::ios::trunc) << text;
 }
 
 // The game's own sign-in at start is XUserAddAsync(1) (three times). "askAccount" shows the picker for those; any
@@ -4849,7 +4950,7 @@ static void gameUpdateDetour(void* self) {
     for (auto& task : tasks) task();
 }
 
-enum class MenuAct { Nothing, Swap, Kick, FreePad, Join, Account, LoginXbox, TakeOver, Screens };
+enum class MenuAct { Nothing, Swap, Kick, FreePad, Join, Account, LoginXbox, TakeOver, Screens, UiSmaller, UiBigger };
 struct MenuItem {
     MenuAct act = MenuAct::Nothing, square = MenuAct::Nothing;
     int     value = -1;
@@ -4858,7 +4959,7 @@ static void runPick(int controller, int pad, int who, MenuItem item, MenuAct act
 
 // The Split screen menu of the player on `controller` (`who`), or, with `who` -1, the menu of a controller that is
 // not playing yet: who it plays as. Tabs: Players and Settings.
-static void openPlayersMenu(int controller, int pad, int who, int tab, int focus) {
+static void openPlayersMenu(int controller, int pad, int who, int tab, int focus, bool focusSquare) {
     auto client = ll::service::getClientInstance();
     if (!client || overlay::isOpen(pad)) return;
     auto& game     = client->getMinecraftGame();
@@ -4895,6 +4996,7 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
     }
     menu.tab   = tab;
     menu.focus = focus;
+    menu.focusSquare = focusSquare;
     auto add   = [&](int t, Row row, Item item) {
         menu.tabs[t].rows.push_back(std::move(row));
         items[t].push_back(item);
@@ -4953,6 +5055,14 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
     add(1, {.kind = Row::Kind::Header, .text = tr("splitscreen.header.layout")}, {});
     if (who >= 0 && std::popcount(unsigned(gPresent.load())) >= 2) // where on the window this player is
         add(1, {.kind = Row::Kind::Button, .text = tr("splitscreen.layout.screen")}, {Act::Screens});
+    if (who >= 0) { // how big this player's interface is while several play
+        add(1, {.kind = Row::Kind::Header, .text = tr("splitscreen.header.uisize")}, {});
+        for (int menus = 0; menus < 2; ++menus) {
+            int now = gUiBigger[menus][who];
+            add(1, {.kind = Row::Kind::Stepper, .text = tr(menus ? "splitscreen.uisize.menus" : "splitscreen.uisize.hud"), .tag = now ? fmt::format("+{}", now) : "0"},
+                {Act::UiSmaller, Act::UiBigger, menus});
+        }
+    }
     if (who >= 0)
         for (int t = 0; t < 2; ++t) add(t, {.kind = Row::Kind::Primary, .text = tr("splitscreen.done")}, {});
     else menu.tabs.pop_back(), items[1].clear();
@@ -5074,6 +5184,14 @@ static void runPick(int controller, int pad, int who, MenuItem item, MenuAct act
                 gJoiningPad[pad] = std::chrono::steady_clock::now();
             switch (act) {
             case Act::Screens: return openScreenPicker(controller, pad, who, r);
+            case Act::UiSmaller:
+            case Act::UiBigger: {
+                auto& setting = gUiBigger[item.value][who];
+                setting       = std::clamp(setting + (act == Act::UiBigger ? 1 : -1), 0, kUiBiggest);
+                account::setConfigInt(fmt::format("{}{}", kUiSizeKey[item.value], who + 1).c_str(), setting);
+                if (auto it = clients.find(SubClientId(who)); it != clients.end() && it->second) resizeInterface(*it->second);
+                return openPlayersMenu(controller, pad, who, 1, r, act == Act::UiBigger);
+            }
             case Act::Swap: { // this controller plays as that player; theirs (if any) comes here
                 auto it = clients.find(SubClientId(item.value));
                 if (it == clients.end() || !it->second) return;
@@ -5295,6 +5413,9 @@ LL_AUTO_TYPE_INSTANCE_HOOK(
 bool MyMod::load() {
     note("SplitScreenMod loading");
     account::install();
+    for (int menus = 0; menus < 2; ++menus)
+        for (int i = 0; i < 4; ++i)
+            gUiBigger[menus][i] = std::clamp(account::configInt(fmt::format("{}{}", kUiSizeKey[menus], i + 1).c_str(), 0), 0, kUiBiggest);
     gLlClient = findLlClientVar(); // checked in enable(), once the client exists
     if (auto cb = findDeviceCallback()) {
         ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(cb), reinterpret_cast<ll::memory::FuncPtr>(&deviceCallbackDetour),
@@ -5524,6 +5645,9 @@ bool MyMod::enable() {
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4CA9D50), fn(&uiProjDetour), &gUiProjOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("interface projection hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x52CDD40), fn(&oreRenderDetour), &gOreRenderOriginal,
+                             ll::memory::HookPriority::Normal) == 0)
+            note("ore ui render hooked");
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6607B50), fn(&uiPassDetour), &gUiPassOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("interface pass hooked");

@@ -10,3 +10,6 @@ splitscreen.done=완료
 splitscreen.loginXbox=Xbox로 로그인
 splitscreen.tag.noController=컨트롤러 없음
 splitscreen.lost.leaves=이 플레이어는 %s초 후에 나갑니다.
+splitscreen.header.uisize=UI 크기
+splitscreen.uisize.hud=HUD
+splitscreen.uisize.menus=메뉴

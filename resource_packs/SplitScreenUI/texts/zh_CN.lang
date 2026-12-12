@@ -10,3 +10,6 @@ splitscreen.done=完成
 splitscreen.loginXbox=使用 Xbox 登录
 splitscreen.tag.noController=无手柄
 splitscreen.lost.leaves=该玩家将在 %s 秒后离开。
+splitscreen.header.uisize=界面大小
+splitscreen.uisize.hud=HUD
+splitscreen.uisize.menus=菜单

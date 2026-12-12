@@ -8,7 +8,7 @@
 // controller only.
 namespace overlay {
 struct Row {
-    enum class Kind { Header, Radio, Player, Button, Primary } kind = Kind::Button;
+    enum class Kind { Header, Radio, Player, Button, Primary, Stepper } kind = Kind::Button; // Stepper: text, tag (the value), - and + squares
     std::string text;
     std::string icon;         // a PNG file, "" for none
     uint32_t    iconTint = 0; // 0xRRGGBB its white parts take, 0 for none
@@ -45,6 +45,7 @@ struct Menu {
     int                           start = -1; // the choice shown first, when not `screen`
     int              tab   = 0;  // shown first
     int              focus = -1; // the row focused first (-1: the first that can be)
+    bool             focusSquare = false; // with it, its square button (a Stepper's +)
     int64_t          closesAt = 0; // steady_clock time it closes by itself (a countdown by the title), 0 for never
     float            area[4]  = {0, 0, 1, 1}; // where it is centred: x, y, width, height as parts of the window
     float            scale    = 2; // window pixels per menu pixel: the game's own interface scale there

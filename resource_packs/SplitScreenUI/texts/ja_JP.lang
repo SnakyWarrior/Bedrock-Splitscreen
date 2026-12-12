@@ -10,3 +10,6 @@ splitscreen.done=完了
 splitscreen.loginXbox=Xboxでサインイン
 splitscreen.tag.noController=コントローラーなし
 splitscreen.lost.leaves=このプレイヤーは %s 秒後に退出します。
+splitscreen.header.uisize=UIの大きさ
+splitscreen.uisize.hud=HUD
+splitscreen.uisize.menus=メニュー

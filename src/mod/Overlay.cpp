@@ -481,6 +481,23 @@ void drawMenu(Open const& open, float windowW, float windowH, int column, int co
             text(dl, gFont, body, ImVec2((a.x + b.x - sz.x) / 2, face - sz.y / 2), 0xFFFFFF, row.text);
             break;
         }
+        case Row::Kind::Stepper: { // the text and value on a panel, then - and + squares side by side (focusSquare: +)
+            ImVec2 plus(b.x - h, a.y), minus(plus.x - 3 * t - h, a.y);
+            button(dl, "neutral", foc && !focusSquare, minus, ImVec2(minus.x + h, b.y), t);
+            button(dl, "neutral", foc && focusSquare, plus, b, t);
+            for (auto [at, sign] : {std::pair{minus, "-"}, std::pair{plus, "+"}}) {
+                auto ss = measure(gFont, body, sign);
+                text(dl, gFont, body, ImVec2(at.x + (h - ss.x) / 2, face - ss.y / 2), 0xFFFFFF, sign);
+            }
+            ImVec2 pb(minus.x - 3 * t, b.y);
+            nine(dl, oreAsset("pressable_secondary_pressed"), ImVec2(a.x, a.y + 2 * t), pb, t);
+            float mid = (a.y + 2 * t + b.y) / 2;
+            auto  sz  = measure(gFont, body, row.text);
+            text(dl, gFont, body, ImVec2(a.x + 4 * t, mid - sz.y / 2), kOutline, row.text);
+            auto vs = measure(gFont, body, row.tag);
+            text(dl, gFont, body, ImVec2(pb.x - 4 * t - vs.x, mid - vs.y / 2), kOutline, row.tag);
+            break;
+        }
         case Row::Kind::Player: {
             if (!row.square.empty()) {
                 ImVec2 sa(b.x - h, a.y);
@@ -808,7 +825,7 @@ int open(int pad, Menu menu, Pick pick) {
     menu.tab   = std::clamp(menu.tab, 0, int(menu.tabs.size()) - 1);
     auto& o    = gOpen[pad];
     o.focus    = focusable(menu, menu.focus) ? menu.focus : firstFocus(menu);
-    o.focusSquare = false;
+    o.focusSquare = menu.focusSquare;
     o.menu     = std::move(menu);
     o.pick     = std::move(pick);
     o.number   = ++gSerial;
@@ -891,11 +908,11 @@ void press(int pad, uint16_t b) {
             for (int i = o.focus + step; i >= 0 && i < int(rows.size()); i += step)
                 if (focusable(m, i)) {
                     o.focus       = i;
-                    o.focusSquare = o.focusSquare && !rows[i].square.empty();
+                    o.focusSquare = rows[i].kind == Row::Kind::Stepper || (o.focusSquare && !rows[i].square.empty());
                     break;
                 }
         }
-        if ((b & (pads::kLeft | pads::kRight)) && focusable(m, o.focus) && !rows[o.focus].square.empty())
+        if ((b & (pads::kLeft | pads::kRight)) && focusable(m, o.focus) && (!rows[o.focus].square.empty() || rows[o.focus].kind == Row::Kind::Stepper))
             o.focusSquare = (b & pads::kRight) != 0;
         if (!m.screens.empty()) {} // picked or closed above
         else if (b & pads::kA && focusable(m, o.focus)) tab = m.tab, row = o.focus, square = o.focusSquare;

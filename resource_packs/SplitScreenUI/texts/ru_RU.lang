@@ -10,3 +10,6 @@ splitscreen.done=Готово
 splitscreen.loginXbox=Войти через Xbox
 splitscreen.tag.noController=Нет геймпада
 splitscreen.lost.leaves=Игрок выйдет через %s с.
+splitscreen.header.uisize=Размер интерфейса
+splitscreen.uisize.hud=HUD
+splitscreen.uisize.menus=Меню
