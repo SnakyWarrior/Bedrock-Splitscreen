@@ -1,11 +1,13 @@
 // The mod's own menu, drawn with Dear ImGui over the whole game window (every split-screen player's part), instead of
-// a game form that needs a player in the world to show it. The game presents through DXGI on Direct3D 12: Present
-// draws the menu into the back buffer just before the game's own Present, on the game's direct command queue (taken
-// from ID3D12CommandQueue::ExecuteCommandLists). It looks like the game's Ore UI: its buttons and tabs are drawn texel by
-// texel from the game's own Ore UI images (data/gui/dist/hbui), in the game's own fonts. Only one controller moves it.
+// a game form that needs a player in the world to show it. The game presents through DXGI, on Direct3D 12 or (some PCs)
+// on 11: Present draws the menu into the back buffer just before the game's own Present, on 12 with the game's direct
+// command queue (taken from ID3D12CommandQueue::ExecuteCommandLists), on 11 with the immediate context (render11).
+// It looks like the game's Ore UI: its buttons and tabs are drawn texel by texel from the game's own Ore UI images
+// (data/gui/dist/hbui), in the game's own fonts. Only one controller moves it.
 #include "mod/Overlay.h"
 #include "mod/Pads.h"
 
+#include <d3d11.h>
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wincodec.h>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include "imgui.h"
+#include "backends/imgui_impl_dx11.h"
 #include "backends/imgui_impl_dx12.h"
 
 #include <fmt/format.h>
@@ -123,6 +126,13 @@ bool takeBuffers(IDXGISwapChain3* chain) {
 }
 
 void loadFonts();
+void startImGui() {
+    ImGui::CreateContext();
+    auto& io       = ImGui::GetIO();
+    io.IniFilename = nullptr;
+    io.LogFilename = nullptr;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+}
 void watchViewports(ID3D12GraphicsCommandList* list); // research, below
 bool init(IDXGISwapChain3* chain) {
     auto queue = gQueue.load();
@@ -148,11 +158,7 @@ bool init(IDXGISwapChain3* chain) {
     gFenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!takeBuffers(chain)) return false;
 
-    ImGui::CreateContext();
-    auto& io       = ImGui::GetIO();
-    io.IniFilename = nullptr;
-    io.LogFilename = nullptr;
-    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
+    startImGui();
     ImGui_ImplDX12_InitInfo info;
     info.Device               = gDevice;
     info.CommandQueue         = queue;
@@ -615,6 +621,63 @@ void reportViewports() {
     gViewports.clear();
 }
 
+// every open menu, as ImGui draw data for the back end's own drawing call
+void drawMenus(float width, float height) {
+    auto& io       = ImGui::GetIO();
+    io.DisplaySize = ImVec2(width, height);
+    ImGui::NewFrame();
+    std::vector<Open> menus;
+    {
+        std::lock_guard lock(gLock);
+        for (auto& [pad, open] : gOpen) menus.push_back(open), menus.back().pick = nullptr; // the drawing needs no pick
+    }
+    auto whole = [](Open const& o) { return o.menu.area[0] == 0 && o.menu.area[1] == 0 && o.menu.area[2] == 1 && o.menu.area[3] == 1; };
+    int  columns = int(std::count_if(menus.begin(), menus.end(), whole)), column = 0;
+    for (auto& o : menus) drawMenu(o, io.DisplaySize.x, io.DisplaySize.y, whole(o) ? column++ : 0, whole(o) ? columns : 1);
+    ImGui::Render();
+}
+
+// The menus on Direct3D 11. Nothing of the back buffer is kept between frames, so the game can resize it at any time.
+void render11(IDXGISwapChain* chain, ID3D11Device* device) {
+    static ID3D11Device* ready = nullptr; // the device ImGui draws with (it holds its own reference)
+    ID3D11DeviceContext* context = nullptr;
+    device->GetImmediateContext(&context);
+    if (ready != device) { // the first menu, or the game made a new device
+        if (ready) ImGui_ImplDX11_Shutdown(), ImGui::DestroyContext();
+        ready = nullptr;
+        startImGui();
+        if (!ImGui_ImplDX11_Init(device, context)) {
+            gFailed = true;
+            context->Release();
+            return note("overlay: could not set up drawing on Direct3D 11");
+        }
+        loadFonts();
+        ready = device;
+        note("overlay: ready on Direct3D 11");
+    }
+    ID3D11Texture2D*        buffer = nullptr;
+    ID3D11RenderTargetView* target = nullptr;
+    if (SUCCEEDED(chain->GetBuffer(0, IID_PPV_ARGS(&buffer))) && SUCCEEDED(device->CreateRenderTargetView(buffer, nullptr, &target))) {
+        D3D11_TEXTURE2D_DESC desc{};
+        buffer->GetDesc(&desc);
+        ImGui_ImplDX11_NewFrame();
+        drawMenus(float(desc.Width), float(desc.Height));
+        // ImGui puts the game's other state back, but not its render targets
+        ID3D11RenderTargetView* was[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+        ID3D11DepthStencilView* depth = nullptr;
+        context->OMGetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, was, &depth);
+        context->OMSetRenderTargets(1, &target, nullptr);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        context->OMSetRenderTargets(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT, was, depth);
+        for (auto view : was)
+            if (view) view->Release();
+        if (depth) depth->Release();
+    }
+    if (target) target->Release();
+    if (buffer) buffer->Release();
+    context->Release();
+}
+
 void render(IDXGISwapChain* chain0) {
     static std::atomic<int> calls{0};
     if (int n = ++calls; n == 1 || n == 600) note(fmt::format("overlay: present {} (queue {})", n, (void*)gQueue.load()));
@@ -629,6 +692,11 @@ void render(IDXGISwapChain* chain0) {
         std::lock_guard lock(gLock);
         shot = std::exchange(gShotPath, {});
         visible = !gOpen.empty();
+    }
+    if (ID3D11Device* device = nullptr; SUCCEEDED(chain0->GetDevice(IID_PPV_ARGS(&device)))) {
+        if (visible) render11(chain0, device); // shortcut: no "shot" (research) on Direct3D 11
+        device->Release();
+        return;
     }
     IDXGISwapChain3* chain = nullptr;
     if (FAILED(chain0->QueryInterface(IID_PPV_ARGS(&chain)))) return;
@@ -655,18 +723,7 @@ void render(IDXGISwapChain* chain0) {
     }
     if (visible) {
         ImGui_ImplDX12_NewFrame();
-        auto& io       = ImGui::GetIO();
-        io.DisplaySize = ImVec2(float(bufferDesc.Width), float(bufferDesc.Height));
-        ImGui::NewFrame();
-        std::vector<Open> menus;
-        {
-            std::lock_guard lock(gLock);
-            for (auto& [pad, open] : gOpen) menus.push_back(open), menus.back().pick = nullptr; // the drawing needs no pick
-        }
-        auto whole = [](Open const& o) { return o.menu.area[0] == 0 && o.menu.area[1] == 0 && o.menu.area[2] == 1 && o.menu.area[3] == 1; };
-        int  columns = int(std::count_if(menus.begin(), menus.end(), whole)), column = 0;
-        for (auto& o : menus) drawMenu(o, io.DisplaySize.x, io.DisplaySize.y, whole(o) ? column++ : 0, whole(o) ? columns : 1);
-        ImGui::Render();
+        drawMenus(float(bufferDesc.Width), float(bufferDesc.Height));
     }
     ID3D12Resource*                    readback = nullptr;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
@@ -784,22 +841,27 @@ void install() {
     chainDesc.BufferCount = 2;
     chainDesc.SwapEffect  = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     HRESULT step[4] = {E_FAIL, E_FAIL, E_FAIL, E_FAIL};
-    if (window && SUCCEEDED(step[0] = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))
-        && SUCCEEDED(step[1] = device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue)))
-        && SUCCEEDED(step[2] = CreateDXGIFactory1(IID_PPV_ARGS(&factory)))
-        && SUCCEEDED(step[3] = factory->CreateSwapChainForHwnd(queue, window, &chainDesc, nullptr, nullptr, &chain))) {
+    if (window && SUCCEEDED(step[0] = CreateDXGIFactory1(IID_PPV_ARGS(&factory)))
+        && SUCCEEDED(step[1] = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))
+        && SUCCEEDED(step[2] = device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&queue))))
+        step[3] = factory->CreateSwapChainForHwnd(queue, window, &chainDesc, nullptr, nullptr, &chain);
+    ID3D11Device* device11 = nullptr;
+    if (!chain && window && factory // no Direct3D 12 on this PC: the game draws with 11
+        && SUCCEEDED(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &device11, nullptr, nullptr)))
+        step[3] = factory->CreateSwapChainForHwnd(device11, window, &chainDesc, nullptr, nullptr, &chain);
+    if (chain) {
         auto chainVt = *reinterpret_cast<void***>(chain);
-        auto queueVt = *reinterpret_cast<void***>(queue);
         hookAt(chainVt[8], reinterpret_cast<void*>(&presentDetour), &gPresentOrig);
         hookAt(chainVt[13], reinterpret_cast<void*>(&resizeDetour), &gResizeOrig);
         hookAt(chainVt[22], reinterpret_cast<void*>(&present1Detour), &gPresent1Orig);
         hookAt(chainVt[39], reinterpret_cast<void*>(&resize1Detour), &gResize1Orig);
-        hookAt(queueVt[10], reinterpret_cast<void*>(&executeDetour), &gExecuteOrig);
-        note("overlay: Direct3D 12 hooked");
+        if (queue && !device11) hookAt((*reinterpret_cast<void***>(queue))[10], reinterpret_cast<void*>(&executeDetour), &gExecuteOrig);
+        note(device11 ? "overlay: hooked (Direct3D 11 only)" : "overlay: Direct3D 12 hooked");
     } else
-        note(fmt::format("overlay: could not make the Direct3D 12 objects to hook (window {}, results {:X} {:X} {:X} {:X})",
+        note(fmt::format("overlay: could not make the Direct3D objects to hook (window {}, results {:X} {:X} {:X} {:X})",
                          (void*)window, uint32_t(step[0]), uint32_t(step[1]), uint32_t(step[2]), uint32_t(step[3])));
     if (chain) chain->Release();
+    if (device11) device11->Release();
     if (factory) factory->Release();
     if (queue) queue->Release();
     if (device) device->Release();

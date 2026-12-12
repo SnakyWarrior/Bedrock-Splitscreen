@@ -16,14 +16,14 @@ option_end()
 add_requires("levilamina " .. (os.getenv("LEVILAMINA_VERSION") or "26.60.*"), {configs = {target_type = get_config("target_type")}})
 
 add_requires("levibuildscript")
-add_requires("imgui", {configs = {dx12 = true}}) -- the mod's own menu, drawn over the whole game window
+add_requires("imgui", {configs = {dx11 = true, dx12 = true}}) -- the mod's own menu, drawn over the whole game window
 
 if not has_config("vs_runtime") then
     set_runtimes("MD")
 end
 
 target("SplitScreenMod")
-    set_version("2.4.0")
+    set_version("2.4.1")
     add_rules("@levibuildscript/linkrule")
     add_rules("@levibuildscript/modpacker")
     if is_plat("windows") then
@@ -46,7 +46,7 @@ target("SplitScreenMod")
         set_toolchains("clang-cl")
     end
     add_packages("levilamina", "imgui")
-    add_syslinks("user32", "winhttp", "shell32", "ole32", "d3d12", "dxgi", "windowscodecs", "GameInput")
+    add_syslinks("user32", "winhttp", "shell32", "ole32", "d3d11", "d3d12", "dxgi", "windowscodecs", "GameInput")
     after_build(function (target) -- the pause-menu button's resource pack goes next to the dll
         local dest = path.join(os.projectdir(), "bin", target:name(), "resource_packs")
         os.tryrm(dest) -- copying onto an existing folder would nest it inside

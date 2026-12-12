@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-12
+
+The mod's menus work on Direct3D 11 too.
+
+### Fixed
+
+- **The mod's menus show on PCs where Minecraft runs on Direct3D 11** (Choose your player, Split screen): they opened without being drawn, so joining as a second player seemed to do nothing.
+
 ## [2.4.0] - 2026-12-12
 
 Every player sets how big their own HUD and menus are.
@@ -230,7 +238,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.1...HEAD
+[2.4.1]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.1.0...v2.2.0
