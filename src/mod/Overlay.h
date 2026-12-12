@@ -22,9 +22,27 @@ struct Tab {
     std::string      name;
     std::vector<Row> rows;
 };
+// One player's part of the window in a screen picker
+struct Box {
+    float       x, y, w, h; // parts of the window
+    int         number;     // the player's number, in the middle
+    std::string icon;       // a PNG beside the number ("" for none)
+    uint32_t    iconTint = 0;
+    bool        you      = false; // the picking player's part: green
+};
 struct Menu {
     std::string      title;
     std::vector<Tab> tabs;
+    // a screen picker instead of tabs: one arrangement of the window per choice, moved between with the d-pad
+    // (towards where the picking player's part lies); A picks it (tab 0, row = the choice)
+    std::vector<std::vector<Box>> screens;
+    int                           screen = 0; // the choice shown first
+    // two groups of choices (by choice; empty: all group 0): the d-pad stays in the shown one, X switches to the other
+    // (group 1 from `otherScreen`, group 0 back to `screen`), with the hint `xLabel`
+    std::vector<int>              groups;
+    int                           otherScreen = -1;
+    std::string                   xLabel;
+    int                           start = -1; // the choice shown first, when not `screen`
     int              tab   = 0;  // shown first
     int              focus = -1; // the row focused first (-1: the first that can be)
     int64_t          closesAt = 0; // steady_clock time it closes by itself (a countdown by the title), 0 for never

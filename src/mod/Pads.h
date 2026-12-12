@@ -6,7 +6,7 @@
 // The controllers' buttons, read by the mod itself (see Pads.cpp).
 namespace pads {
 constexpr uint16_t kUp = 0x0001, kDown = 0x0002, kLeft = 0x0004, kRight = 0x0008, kStart = 0x0010, kLB = 0x0100, kRB = 0x0200,
-                   kHome = 0x0400, kA = 0x1000, kB = 0x2000;
+                   kHome = 0x0400, kA = 0x1000, kB = 0x2000, kX = 0x4000;
 constexpr int kMaxPads = 8;
 struct Pad {
     int      index     = -1; // the mod's own number for this controller, 0 to kMaxPads - 1, kept while it is connected

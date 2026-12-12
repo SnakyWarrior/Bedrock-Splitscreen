@@ -42,7 +42,7 @@ int homeButton(uint16_t vid, uint16_t pid) {
 uint16_t toButtons(GameInputGamepadState const& g) {
     uint16_t b = 0;
     auto     on = [&](GameInputGamepadButtons from, uint16_t to) { b |= (g.buttons & from) ? to : 0; };
-    on(GameInputGamepadMenu, kStart), on(GameInputGamepadA, kA), on(GameInputGamepadB, kB);
+    on(GameInputGamepadMenu, kStart), on(GameInputGamepadA, kA), on(GameInputGamepadB, kB), on(GameInputGamepadX, kX);
     on(GameInputGamepadDPadUp, kUp), on(GameInputGamepadDPadDown, kDown), on(GameInputGamepadDPadLeft, kLeft);
     on(GameInputGamepadDPadRight, kRight), on(GameInputGamepadLeftShoulder, kLB), on(GameInputGamepadRightShoulder, kRB);
     // the left stick pushed far counts as the d-pad
@@ -102,15 +102,23 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                 if (xstate(k, &s) != ERROR_SUCCESS) continue;
                 auto& g      = s.Gamepad;
                 int   pushed = int(0.6f * 32767);
-                xbuttons[k]  = (g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kLB | kRB | kHome | kA | kB))
+                xbuttons[k]  = (g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kLB | kRB | kHome | kA | kB | kX))
                             | (g.sThumbLY > pushed ? kUp : 0) | (g.sThumbLY < -pushed ? kDown : 0)
                             | (g.sThumbLX < -pushed ? kLeft : 0) | (g.sThumbLX > pushed ? kRight : 0);
             }
             for (int i = 0; i < kMaxPads; ++i) {
                 {
-                    std::lock_guard lock(gLock);
-                    uint16_t        buttons = 0;
-                    if (auto device = gDevice[i]) {
+                    // GameInput is called without gLock held: its device callback (above) takes gLock while GameInput
+                    // holds its own lock, so holding gLock here while calling it deadlocked the game when a pad moved
+                    IGameInputDevice* device = nullptr;
+                    Pad               pad;
+                    {
+                        std::lock_guard lock(gLock);
+                        if ((device = gDevice[i])) device->AddRef();
+                        pad = gPads[i];
+                    }
+                    uint16_t buttons = 0;
+                    if (device) {
                         IGameInputReading* reading = nullptr;
                         auto kind = GameInputKind(GameInputKindGamepad | GameInputKindControllerButton);
                         if (SUCCEEDED(input->GetCurrentReading(kind, device, &reading)) && reading) {
@@ -118,19 +126,21 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                             if (reading->GetGamepadState(&g)) buttons = toButtons(g);
                             bool     raw[64]{};
                             uint32_t count = reading->GetControllerButtonState(64, raw);
-                            if (int home = homeButton(gPads[i].vid, gPads[i].pid); home >= 0 && count > uint32_t(home) && raw[home])
+                            if (int home = homeButton(pad.vid, pad.pid); home >= 0 && count > uint32_t(home) && raw[home])
                                 buttons |= kHome;
                             // research: which raw button a non-Xbox pad pressed (to find Home on more pads)
                             static bool rawLast[kMaxPads][64]{};
-                            for (uint32_t j = 0; j < count && !xinputPad(gPads[i].vid); ++j) {
+                            for (uint32_t j = 0; j < count && !xinputPad(pad.vid); ++j) {
                                 if (raw[j] && !rawLast[i][j])
-                                    my_mod::noteText(fmt::format("pads: pad {} ({:04X}:{:04X}) raw button {}", i, gPads[i].vid, gPads[i].pid, j));
+                                    my_mod::noteText(fmt::format("pads: pad {} ({:04X}:{:04X}) raw button {}", i, pad.vid, pad.pid, j));
                                 rawLast[i][j] = raw[j];
                             }
                             reading->Release();
                         }
+                        device->Release();
                     }
-                    gPads[i].buttons = buttons;
+                    std::lock_guard lock(gLock);
+                    if (gDevice[i] == device) gPads[i].buttons = buttons; // unless the pad went or changed meanwhile
                 }
             }
             {

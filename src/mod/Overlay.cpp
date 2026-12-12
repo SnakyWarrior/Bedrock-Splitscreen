@@ -39,7 +39,7 @@ std::mutex gLock; // the menus, set from the controllers' thread and read on the
 struct Open {
     Menu menu;
     Pick pick;
-    int  focus = -1, number = 0;
+    int  focus = -1, number = 0, screen = 0; // screen: the screen picker's choice shown
     bool focusSquare = false;
     uint16_t vid = 0; // the controller's vendor: its buttons' pictures
 };
@@ -47,18 +47,18 @@ struct Open {
 // The game's own button pictures for the controller that moves the menu: PlayStation (Sony), Switch (Nintendo), else Xbox.
 // shortcut: on a Nintendo pad GameInput's A is the bottom button, labelled B there (and B is A); unconfirmed by the user
 struct Glyphs {
-    char const *select, *back, *left, *right;
+    char const *select, *back, *left, *right, *x;
 };
 Glyphs glyphsFor(uint16_t vid) {
     constexpr char const* dir = "data/gui/dist/hbui/assets/";
     static std::string    ps[] = {std::string(dir) + "A-464996f33f5e41cea99e.png", std::string(dir) + "B-6156614a8133471b5f6e.png",
-                                  std::string(dir) + "LB-61b18ff6732def7f9dc4.png", std::string(dir) + "RB-dd7a6fe3b2ca8484959a.png"};
+                                  std::string(dir) + "LB-61b18ff6732def7f9dc4.png", std::string(dir) + "RB-dd7a6fe3b2ca8484959a.png", std::string(dir) + "X-586b8c9f27cb107ea2ab.png"}; // X: the square
     static std::string    ns[] = {std::string(dir) + "B-0ed99dcc7c88ed3000db.png", std::string(dir) + "A-4cccefbe0659f849ce10.png",
-                                  std::string(dir) + "LB-b6505e38b7cf7e9e85f9.png", std::string(dir) + "RB-e61d8fc0f14cc3902b60.png"};
+                                  std::string(dir) + "LB-b6505e38b7cf7e9e85f9.png", std::string(dir) + "RB-e61d8fc0f14cc3902b60.png", std::string(dir) + "X-8711924a65daa4aa84e9.png"};
     static std::string    xb[] = {std::string(dir) + "A-92ab2862d0941be634a3.png", std::string(dir) + "B-d658c2c4557e0c9b48ed.png",
-                                  std::string(dir) + "LB-5e69748ac5a8affd5f8d.png", std::string(dir) + "RB-696e802ed4fd417759a3.png"};
+                                  std::string(dir) + "LB-5e69748ac5a8affd5f8d.png", std::string(dir) + "RB-696e802ed4fd417759a3.png", std::string(dir) + "X-6d6daa1e61a861020204.png"};
     auto& g = vid == 0x054C ? ps : vid == 0x057E ? ns : xb;
-    return {g[0].c_str(), g[1].c_str(), g[2].c_str(), g[3].c_str()};
+    return {g[0].c_str(), g[1].c_str(), g[2].c_str(), g[3].c_str(), g[4].c_str()};
 }
 std::map<int, Open> gOpen; // controller -> its menu (each controller has its own)
 int                 gSerial = 0;
@@ -317,8 +317,70 @@ int rowHeight(Row::Kind k) { // in texels
     }
 }
 
+// A screen picker: the window as a rectangle, split into the players' parts; each part shows its player's marker and
+// number, the picking player's part is green. The d-pad shows another choice, A takes it.
+void drawScreens(Open const& open, float windowW, float windowH) {
+    auto const& m   = open.menu;
+    auto const& boxes = m.screens[std::clamp(open.screen, 0, int(m.screens.size()) - 1)];
+    float X = std::round(m.area[0] * windowW), Y = std::round(m.area[1] * windowH);
+    float W = std::round(m.area[2] * windowW), H = std::round(m.area[3] * windowH);
+    constexpr int kWidth = 210, kPad = 8, kTitle = 24, kFooter = 18;
+    int   inner   = kWidth - 2 * kPad;
+    int   screenH = int(std::round(inner * windowH / std::max(windowW, 1.f))); // the window's shape
+    int   heightT = kTitle + kPad + screenH + kPad + kFooter;
+    float fit = std::min(H * 0.94f / heightT, W * 0.96f / kWidth);
+    float t   = std::min(std::max(1.f, std::round(m.scale)), fit);
+    gT        = t;
+    float pw = kWidth * t, ph = heightT * t;
+    float x0 = X + std::round((W - pw) / 2), y0 = Y + std::round((H - ph) / 2);
+    auto  dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(ImVec2(X, Y), ImVec2(X + W, Y + H), IM_COL32(0, 0, 0, 150));
+    dl->AddRectFilled(ImVec2(x0 - 2 * t, y0 - 2 * t), ImVec2(x0 + pw + 2 * t, y0 + ph + 2 * t), rgb(kOutline));
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + ph), rgb(kDark));
+    dl->AddRectFilled(ImVec2(x0, y0), ImVec2(x0 + pw, y0 + kTitle * t), rgb(kPanel));
+    dl->AddRectFilled(ImVec2(x0, y0 + kTitle * t - t), ImVec2(x0 + pw, y0 + kTitle * t), rgb(kOutline));
+    float titleSize = 12 * t;
+    auto  ts        = measure(gTitle, titleSize, m.title);
+    text(dl, gTitle, titleSize, ImVec2(x0 + (pw - ts.x) / 2, y0 + (kTitle * t - t - ts.y) / 2), 0xFFFFFF, m.title);
+    // the window, and each player's part in it (a dark line between parts)
+    float sx = x0 + kPad * t, sy = y0 + (kTitle + kPad) * t, sw = inner * t, sh = screenH * t;
+    dl->AddRectFilled(ImVec2(sx - t, sy - t), ImVec2(sx + sw + t, sy + sh + t), rgb(kOutline));
+    dl->AddRectFilled(ImVec2(sx, sy), ImVec2(sx + sw, sy + sh), rgb(0x000000)); // a part nobody has stays black
+    for (auto const& box : boxes) {
+        ImVec2 a(std::round(sx + box.x * sw), std::round(sy + box.y * sh)), b(std::round(sx + (box.x + box.w) * sw), std::round(sy + (box.y + box.h) * sh));
+        dl->AddRectFilled(a, b, rgb(kOutline));
+        dl->AddRectFilled(ImVec2(a.x + t, a.y + t), ImVec2(b.x - t, b.y - t), rgb(box.you ? 0x3C8527 : 0x6D6D6E));
+        if (box.you) dl->AddRect(ImVec2(a.x + 2 * t, a.y + 2 * t), ImVec2(b.x - 2 * t, b.y - 2 * t), rgb(0xFFFFFF), 0, 0, t);
+        float numSize = 16 * t, icon = 14 * t;
+        auto  label   = std::to_string(box.number);
+        auto  ls      = measure(gTitle, numSize, label);
+        float total = (box.icon.empty() ? 0 : icon + 3 * t) + ls.x;
+        float cx = (a.x + b.x - total) / 2, cy = (a.y + b.y) / 2;
+        if (!box.icon.empty()) {
+            picture(dl, box.icon, ImVec2(std::round(cx), std::round(cy - icon / 2)), icon, box.iconTint);
+            cx += icon + 3 * t;
+        }
+        text(dl, gTitle, numSize, ImVec2(std::round(cx), std::round(cy - ls.y / 2)), 0xFFFFFF, label);
+    }
+    float tagSize = 7 * t, glyph = 10 * t, fy = y0 + ph - kFooter * t + (kFooter * t - glyph) / 2;
+    float fx    = x0 + pw - kPad * t;
+    auto  hint  = [&](char const* path, std::string const& label) {
+        auto sz = measure(gFont, tagSize, label);
+        fx -= sz.x;
+        text(dl, gFont, tagSize, ImVec2(fx, fy + (glyph - sz.y) / 2), kLight, label);
+        fx -= glyph + 2 * t;
+        picture(dl, path, ImVec2(fx, fy), glyph);
+        fx -= 6 * t;
+    };
+    dl->AddRectFilled(ImVec2(x0, y0 + ph - kFooter * t), ImVec2(x0 + pw, y0 + ph - kFooter * t + t), rgb(kOutline));
+    hint(glyphsFor(open.vid).back, "Back");
+    hint(glyphsFor(open.vid).select, "Select");
+    if (m.otherScreen >= 0 && !m.xLabel.empty()) hint(glyphsFor(open.vid).x, m.xLabel);
+}
+
 // `column` of `columns`: menus over the whole window (controllers joining) stand side by side
 void drawMenu(Open const& open, float windowW, float windowH, int column, int columns) {
+    if (!open.menu.screens.empty()) return drawScreens(open, windowW, windowH);
     Menu m           = open.menu;
     int  focus       = open.focus;
     bool focusSquare = open.focusSquare;
@@ -582,7 +644,7 @@ void render(IDXGISwapChain* chain0) {
         std::vector<Open> menus;
         {
             std::lock_guard lock(gLock);
-            for (auto& [pad, open] : gOpen) menus.push_back({open.menu, nullptr, open.focus, open.number, open.focusSquare});
+            for (auto& [pad, open] : gOpen) menus.push_back(open), menus.back().pick = nullptr; // the drawing needs no pick
         }
         auto whole = [](Open const& o) { return o.menu.area[0] == 0 && o.menu.area[1] == 0 && o.menu.area[2] == 1 && o.menu.area[3] == 1; };
         int  columns = int(std::count_if(menus.begin(), menus.end(), whole)), column = 0;
@@ -741,7 +803,8 @@ int firstFocus(Menu const& m) {
 
 int open(int pad, Menu menu, Pick pick) {
     std::lock_guard lock(gLock);
-    if (menu.tabs.empty()) return 0;
+    if (menu.tabs.empty() && menu.screens.empty()) return 0;
+    if (menu.tabs.empty()) menu.tabs.push_back({}); // a screen picker has no rows
     menu.tab   = std::clamp(menu.tab, 0, int(menu.tabs.size()) - 1);
     auto& o    = gOpen[pad];
     o.focus    = focusable(menu, menu.focus) ? menu.focus : firstFocus(menu);
@@ -749,6 +812,7 @@ int open(int pad, Menu menu, Pick pick) {
     o.menu     = std::move(menu);
     o.pick     = std::move(pick);
     o.number   = ++gSerial;
+    o.screen   = std::clamp(o.menu.start >= 0 ? o.menu.start : o.menu.screen, 0, std::max(0, int(o.menu.screens.size()) - 1));
     o.vid      = 0;
     for (auto& p : pads::all())
         if (p.index == pad) o.vid = p.vid;
@@ -788,7 +852,35 @@ void press(int pad, uint16_t b) {
         auto& o    = it->second;
         auto& m    = o.menu;
         auto& rows = m.tabs[m.tab].rows;
-        if (m.tabs.size() > 1 && (b & (pads::kLB | pads::kRB))) {
+        auto groupOf = [&](int c) { return c >= 0 && c < int(m.groups.size()) ? m.groups[c] : 0; };
+        if (!m.screens.empty() && (b & pads::kX) && m.otherScreen >= 0) { // the other group of choices
+            o.screen = groupOf(o.screen) == 0 ? m.otherScreen : m.screen;
+            return;
+        }
+        if (!m.screens.empty() && (b & (pads::kUp | pads::kDown | pads::kLeft | pads::kRight))) {
+            // screen picker: the nearest choice whose own part lies that way
+            auto mine = [&](int c, float& x, float& y) {
+                for (auto& box : m.screens[c])
+                    if (box.you) return x = box.x + box.w / 2, y = box.y + box.h / 2, true;
+                return false;
+            };
+            float cx, cy, best = 1e9f;
+            if (!mine(o.screen, cx, cy)) return;
+            bool vertical = b & (pads::kUp | pads::kDown);
+            for (int c = 0; c < int(m.screens.size()); ++c) {
+                float x, y;
+                if (c == o.screen || groupOf(c) != groupOf(o.screen) || !mine(c, x, y)) continue;
+                float dx = x - cx, dy = y - cy;
+                bool  way = b & pads::kUp ? dy < -0.01f : b & pads::kDown ? dy > 0.01f : b & pads::kLeft ? dx < -0.01f : dx > 0.01f;
+                float d   = vertical ? std::abs(dy) + 2 * std::abs(dx) : std::abs(dx) + 2 * std::abs(dy);
+                if (way && d < best) best = d, o.screen = c;
+            }
+            return;
+        }
+        if (!m.screens.empty()) {
+            if (b & pads::kA) tab = 0, row = o.screen;
+            else if (!(b & (pads::kB | pads::kHome))) return;
+        } else if (m.tabs.size() > 1 && (b & (pads::kLB | pads::kRB))) {
             m.tab         = (m.tab + (b & pads::kRB ? 1 : int(m.tabs.size()) - 1)) % int(m.tabs.size());
             o.focus       = firstFocus(m);
             o.focusSquare = false;
@@ -805,7 +897,8 @@ void press(int pad, uint16_t b) {
         }
         if ((b & (pads::kLeft | pads::kRight)) && focusable(m, o.focus) && !rows[o.focus].square.empty())
             o.focusSquare = (b & pads::kRight) != 0;
-        if (b & pads::kA && focusable(m, o.focus)) tab = m.tab, row = o.focus, square = o.focusSquare;
+        if (!m.screens.empty()) {} // picked or closed above
+        else if (b & pads::kA && focusable(m, o.focus)) tab = m.tab, row = o.focus, square = o.focusSquare;
         else if (!(b & (pads::kB | pads::kHome))) return; // B or Home closes it
         fire = std::move(o.pick);
         gOpen.erase(it);

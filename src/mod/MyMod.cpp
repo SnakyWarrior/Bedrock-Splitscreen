@@ -2,6 +2,9 @@
 #include <tlhelp32.h>
 #include "mod/MyMod.h"
 
+#include <array>
+#include <bit>
+#include <numeric>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -78,6 +81,9 @@
 #include "mc/network/ServerNetworkHandler.h"
 #include "mc/server/ServerPlayer.h"
 #include "mc/client/gui/GuiData.h"
+#include "mc/client/gui/oreui/Scene.h"
+#include "mc/client/gui/screens/SceneStack.h"
+#include "mc/client/gui/screens/ScreenView.h"
 #include "mod/Overlay.h"
 #include "mod/Pads.h"
 #include "mc/network/MinecraftPackets.h"
@@ -410,8 +416,12 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
 static void askToJoin(IMinecraftGame& game, int controller);
 static int  padOfController(int controller);
 static std::atomic_bool  gLayout3{true}; // "layout3 0": three players in the game's own quarters (see viewportDetour)
+static std::atomic<uint32_t> gOthersPx{0}; // players 2-4's largest GuiData pixels (width | height << 16), from the client tick (in a world only)
+static std::atomic<void*> gGuiBySub[4]{};    // each player's GuiData, kept by the client thread
+static std::atomic<void*> gClientBySub[4]{};
 static std::atomic<int>   gNorm3{1};
 static void armGuiWatch(uintptr_t addr);
+static std::atomic<uintptr_t> gRrObj{0}; // research, see rrDetour
 static uintptr_t gGuiWatch = 0;
 static std::atomic<int>   gVp3{7};
 static std::atomic<bool>  gResize{false}; // research "resize": size every player again now
@@ -423,6 +433,85 @@ static std::atomic<int>   gSsd3{0}; // research "ssd3 N" (see pollTrigger)
 static bool              gSsdDone = false; // research "vpi3 0|1" (see setViewportDetour) // research "vp3 mask" (see viewportDetour) // research "norm3 N" (see normSizeDetour)
 static std::atomic<int>   gDirection{0}; // the split direction of the last three-player layout (0 top and bottom, 1 side by side)
 static std::map<int, int> gPlayerMenu; // pad -> the player whose menu it has open (client thread)
+// Who has which part of the window, chosen with the menu's screen picker (client thread writes, render thread reads).
+// The window is four quarters (bit 0 top left, 1 top right, 2 bottom left, 3 bottom right); each playing player has
+// one quarter or a half (two side by side quarters). A quarter nobody has stays black.
+static std::atomic<int> gCellsOf[4]{0, 0, 0, 0}; // by player; used when every playing player has a part, without overlaps
+static std::atomic<int> gPresent{0};  // a bit per playing player (client thread)
+struct Part {
+    float x, y, w, h; // parts of the window
+};
+constexpr int kHalves[4] = {0b0101, 0b1010, 0b0011, 0b1100}; // left, right, top, bottom
+static bool   validPart(int cells) { return std::popcount(unsigned(cells)) == 1 || std::find(kHalves, kHalves + 4, cells) != kHalves + 4; }
+// the game's own parts: two players halves, three one half and two quarters (side 0 left, 2 top), four in order
+static void defaultCells(int present, int side, int (&out)[4]) {
+    int players[4], n = 0;
+    for (int i = 0; i < 4; ++i) out[i] = 0;
+    for (int i = 0; i < 4; ++i)
+        if (present >> i & 1) players[n++] = i;
+    if (n == 4)
+        for (int i = 0; i < 4; ++i) out[i] = 1 << i;
+    if (n < 2 || n > 3) return;
+    out[players[0]] = kHalves[side];
+    int other       = kHalves[side ^ 1];
+    if (n == 2) return void(out[players[1]] = other);
+    out[players[1]] = other & -other, out[players[2]] = other & ~(other & -other);
+}
+static int currentSide() { return gDirection == 1 ? 0 : 2; }
+// every player's cells: the chosen ones when they fit these players, else the game's own
+static void resolveCells(int present, int (&out)[4]) {
+    int used = 0;
+    bool ok  = true;
+    for (int i = 0; i < 4; ++i) {
+        out[i] = gCellsOf[i];
+        if (!(present >> i & 1)) out[i] = 0;
+        else ok = ok && validPart(out[i]) && !(used & out[i]), used |= out[i];
+    }
+    if (!ok) defaultCells(present, currentSide(), out);
+}
+static bool customCells(int present) {
+    int chosen[4], cells[4];
+    for (int i = 0; i < 4; ++i) chosen[i] = (present >> i & 1) ? gCellsOf[i].load() : 0;
+    resolveCells(present, cells);
+    return std::equal(cells, cells + 4, chosen);
+}
+static Part partOf(int cells) {
+    bool left = cells & 0b0101, right = cells & 0b1010, top = cells & 0b0011, bottom = cells & 0b1100;
+    return {left ? 0.f : 0.5f, top ? 0.f : 0.5f, left && right ? 1.f : 0.5f, top && bottom ? 1.f : 0.5f};
+}
+// `sub`'s part with the chosen arrangement; false when it is not playing or alone
+static bool arrangedPart(int sub, Part& out) {
+    int present = gPresent, cells[4];
+    if (std::popcount(unsigned(present)) < 2 || sub < 0 || sub > 3 || !(present >> sub & 1)) return false;
+    resolveCells(present, cells);
+    return out = partOf(cells[sub]), true;
+}
+// The picker's moves on `cells` (players' cells). `who` takes quarter `q`: who had it gets one of `who`'s old quarters
+// (or, with a half, keeps its other quarter); the rest of `who`'s old part stays black.
+static void takeQuarter(int (&cells)[4], int who, int q) {
+    int old = cells[who], bit = 1 << q;
+    cells[who] = bit;
+    for (int x = 0; x < 4; ++x)
+        if (x != who && cells[x] & bit) cells[x] = cells[x] != bit ? cells[x] & ~bit : old & -old;
+}
+// `who` takes a half: anyone there keeps what is left of its part, or moves to a free quarter next to it
+static void takeHalf(int (&cells)[4], int who, int half) {
+    cells[who] = half;
+    for (int x = 0; x < 4; ++x) {
+        if (x == who || !(cells[x] & half)) continue;
+        int was = std::countr_zero(unsigned(cells[x])), rest = cells[x] & ~half;
+        if ((cells[x] = rest)) continue;
+        int used = 0;
+        for (int i = 0; i < 4; ++i) used |= cells[i];
+        int pick = -1;
+        for (int c : {was ^ 1, was ^ 2, was ^ 3}) // next to it first
+            if (!(used >> c & 1)) { pick = c; break; }
+        if (pick < 0) // all taken: someone else's half gives up a quarter
+            for (int y = 0; y < 4 && pick < 0; ++y)
+                if (y != who && std::popcount(unsigned(cells[y])) == 2) pick = std::countr_zero(unsigned(cells[y])), cells[y] &= ~(1 << pick);
+        if (pick >= 0) cells[x] = 1 << pick;
+    }
+}
 // A player's part of the window, as parts of the window (x, y, width, height); false when it has none.
 template <class Clients>
 static bool playerArea(Clients const& clients, int who, float (&area)[4]) {
@@ -903,9 +992,24 @@ static uintptr_t viewsDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 
 }
 // 66341B0: endFrame builds one 0x618 view per camera the game handed over; 2nd argument is the camera's id byte
 static ll::memory::FuncPtr gBuildViewOrig;
+static std::atomic<int>    gUiSize{0};
 // it has ~20 arguments (16 on the stack): all of them are passed on, or the stack ones arrive as garbage
 static uintptr_t buildViewDetour(Args8 a0, Args8 a1, Args8 a2, Args8 a3, Args8 a4, Args8 a5, Args8 a6, Args8 a7, Args8 a8, Args8 a9, Args8 a10, Args8 a11, Args8 a12, Args8 a13, Args8 a14, Args8 a15, Args8 a16, Args8 a17, Args8 a18, Args8 a19, Args8 a20, Args8 a21, Args8 a22, Args8 a23) {
     { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("buildView id {} from {:X}", int(uint8_t(a1)), uintptr_t(_ReturnAddress()) - gameBase())]++; }
+    // Each camera's view gets the shared render size (player 1's pixels) and its own rectangle (a3: x, y, w, h). With player 1
+    // on a half, the quarters' interface was laid out in that size and squeezed into the top of the quarter: give a camera
+    // whose rectangle is smaller than the shared size its own rectangle's size (fix3 bit 131072 turns this off)
+    if (!(gFix3 & 131072) && a2 && a3) {
+        auto size = reinterpret_cast<uint16_t*>(a2);
+        auto rect = reinterpret_cast<float const*>(a3);
+        if (rect[2] >= size[0] / 4.f && rect[3] >= size[1] / 4.f && rect[2] <= size[0] && rect[3] <= size[1] && (rect[2] < size[0] || rect[3] < size[1]))
+            size[0] = uint16_t(rect[2] + 0.5f), size[1] = uint16_t(rect[3] + 0.5f);
+    }
+    // research "uisize IWWWWHHHH": give camera I the view size WWWWxHHHH (a2 points at two ushorts, w then h)
+    if (int v = gUiSize.load(); v && uint8_t(a1) == v / 100000000) {
+        reinterpret_cast<uint16_t*>(a2)[0] = uint16_t(v / 10000 % 10000);
+        reinterpret_cast<uint16_t*>(a2)[1] = uint16_t(v % 10000);
+    }
     return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gBuildViewOrig)(a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23);
 }
 // bgfx's frame (BC661E0) fails fast with "Disabling dynamic texture handles is not supported" when the reset flags drop
@@ -974,6 +1078,18 @@ static void shareCameraOrigin(uintptr_t cam0, uintptr_t cam1, int layout) {
     for (int off : {0x124, 0x128, 0x12C}) f(cam1, off) = f(cam0, off);
 }
 static void endFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
+    // The shared render size (the game: player 1's pixels) becomes the largest part's, so a player moved by the screen
+    // picker to a bigger part than player 1's is not cut to player 1's size (smaller parts: see buildViewDetour)
+    if (!(gFix3 & 262144) && a && a == *reinterpret_cast<uintptr_t const*>(gameBase() + 0x128C3048)) {
+        uint32_t others = gOthersPx; // never larger than player 1 alone; not their GuiData: it is freed on the client thread when they leave
+        uint16_t w = uint16_t(others), h = uint16_t(others >> 16);
+        if (auto gui = gGuiBySub[0].load()) {
+            auto px = reinterpret_cast<float const*>(uintptr_t(gui) + 0x48);
+            w = std::max(w, uint16_t(px[0])), h = std::max(h, uint16_t(px[1]));
+        }
+        auto size = reinterpret_cast<uint16_t*>(a + 0x6EA); // window width, height, then render width, height
+        if (w && h) size[2] = std::min(w, size[0]), size[3] = std::min(h, size[1]);
+    }
     if (auto ctx = reinterpret_cast<uintptr_t const*>(b); ctx && ctx[0x40 / 8] - ctx[0x38 / 8] == 2 * 0x208)
         for (int i = 0; i < 2; ++i)
             for (int k = 0; k < 3; ++k) gCamPos[i][k] = *reinterpret_cast<float const*>(ctx[0x38 / 8] + i * 0x208 + 0x124 + 4 * k);
@@ -1012,9 +1128,32 @@ static void endFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
 static void*                 gFirstLevel  = nullptr;
 static void*                 gFirstCamera = nullptr;
 // VV research: who changes int options (graphics mode: 1 Fancy, 2 Vibrant Visuals) when player 2 joins
+static std::atomic<IntOption*> gGfxOption{nullptr}; // the graphics mode option (seen set by the settings screen or a join)
 LL_AUTO_TYPE_INSTANCE_HOOK(VvOptionHook, ll::memory::HookPriority::Normal, IntOption, &IntOption::set, void, int value, bool save) {
-    note("option set {:X} to {} save {} from {:X}", reinterpret_cast<uintptr_t>(this), value, save, uintptr_t(_ReturnAddress()) - gameBase());
+    auto from = uintptr_t(_ReturnAddress()) - gameBase();
+    note("option set {:X} to {} save {} from {:X}", reinterpret_cast<uintptr_t>(this), value, save, from);
+    if (from == 0xB61CC9 || from == 0x876BA0) gGfxOption = this;
     origin(value, save);
+}
+// research: where JSON UI screens get the mouse pointer (screen pixels?) and their size; a line per call while
+// "ptrlog N" counts down
+static std::atomic<int> gPtrLog{400}; // on from the start: the next real mouse use gets logged
+static std::atomic<int> gCohFix{1}; // "cohfix 0": Ore UI gets the window's mouse position, 1: minus player 1's part offset (see cohMouseDetour)
+// research: UIScene::handlePointerLocation (4CCE060): the event's x, y (shorts at +4, +6) before the scene maps them with
+// its player's viewport offset and GUI scale
+static ll::memory::FuncPtr gScenePtrOrig = nullptr;
+static uintptr_t scenePtrDetour(Args8 scene, Args8 event, Args8 focus, Args8 d) {
+    if (gPtrLog > 0 && gPtrLog-- > 0 && event)
+        note("ptrlog: scene {:X} from {:X} event {} {}", uintptr_t(scene), uintptr_t(_ReturnAddress()) - gameBase(),
+             reinterpret_cast<short const*>(event)[2], reinterpret_cast<short const*>(event)[3]);
+    return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8)>(gScenePtrOrig)(scene, event, focus, d);
+}
+LL_AUTO_TYPE_INSTANCE_HOOK(PointerHook, ll::memory::HookPriority::Normal, ScreenView, &ScreenView::_handlePointerLocation, void,
+                           glm::vec2 const& position, FocusImpact focus, bool motionless, bool scrolling) {
+    if (gPtrLog > 0 && gPtrLog-- > 0)
+        note("ptrlog: {} at {} {} size {} {} from {:X}", getScreenName(), position.x, position.y, this->mSize->x, this->mSize->y,
+             uintptr_t(_ReturnAddress()) - gameBase());
+    origin(position, focus, motionless, scrolling);
 }
 LL_AUTO_TYPE_INSTANCE_HOOK(VvLevelHook, ll::memory::HookPriority::Normal, LevelRenderer, &LevelRenderer::renderLevel, void, ScreenContext& sc, FrameRenderObject const& ro) {
     { std::lock_guard lock(gDeclaredLock); gVvCalls[fmt::format("renderLevel {}", (void*)this)]++; }
@@ -1104,6 +1243,40 @@ LL_AUTO_TYPE_INSTANCE_HOOK(VvRenderHook, ll::memory::HookPriority::Normal, GameR
     }
 }
 
+// research "vplog 1|0": every distinct D3D12 viewport / scissor rect the game sets, counted while on, logged when turned off.
+// The command-list functions are found through a throwaway device of our own (same d3d12 code as the game's)
+static ll::memory::FuncPtr          gRsVpOrig = nullptr, gRsScOrig = nullptr;
+static std::atomic<int>             gVpLog{0};
+static std::mutex                   gVpMu;
+static std::map<std::string, int>   gVpSeen;
+static void rsVpDetour(void* self, unsigned n, float const* v) { // D3D12_VIEWPORT: x, y, w, h, min, max
+    if (gVpLog && n) { std::lock_guard l(gVpMu); gVpSeen[fmt::format("vp {} {} {} {} x{}", v[0], v[1], v[2], v[3], n)]++; }
+    reinterpret_cast<void (*)(void*, unsigned, float const*)>(gRsVpOrig)(self, n, v);
+}
+static void rsScDetour(void* self, unsigned n, long const* r) { // RECT: left, top, right, bottom
+    if (gVpLog && n) { std::lock_guard l(gVpMu); gVpSeen[fmt::format("sc {} {} {} {} x{}", r[0], r[1], r[2], r[3], n)]++; }
+    reinterpret_cast<void (*)(void*, unsigned, long const*)>(gRsScOrig)(self, n, r);
+}
+static void hookViewports() {
+    if (gRsVpOrig) return;
+    auto d3d = LoadLibraryW(L"d3d12.dll");
+    using Create = HRESULT(WINAPI*)(IUnknown*, int, REFIID, void**);
+    auto create = d3d ? reinterpret_cast<Create>(GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
+    static GUID const devId   = {0x189819f1, 0x1db6, 0x4b57, {0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7}}; // ID3D12Device
+    static GUID const allocId = {0x6102dee4, 0xaf59, 0x4b09, {0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24}}; // ID3D12CommandAllocator
+    static GUID const listId  = {0x5b160d0f, 0xac1b, 0x4185, {0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55}}; // ID3D12GraphicsCommandList
+    void *dev = nullptr, *alloc = nullptr, *list = nullptr;
+    if (!create || create(nullptr, 0xb000, devId, &dev) < 0) return note("vplog: no device");
+    auto vt = *reinterpret_cast<void***>(dev);
+    // ID3D12Device: 9 CreateCommandAllocator(type, riid, out), 12 CreateCommandList(mask, type, alloc, pso, riid, out)
+    reinterpret_cast<HRESULT (*)(void*, int, REFIID, void**)>(vt[9])(dev, 0, allocId, &alloc);
+    if (alloc) reinterpret_cast<HRESULT (*)(void*, unsigned, int, void*, void*, REFIID, void**)>(vt[12])(dev, 0, 0, alloc, nullptr, listId, &list);
+    if (!list) return note("vplog: no command list");
+    auto lv = *reinterpret_cast<void***>(list);
+    ll::memory::hook(lv[21], reinterpret_cast<ll::memory::FuncPtr>(&rsVpDetour), &gRsVpOrig, ll::memory::HookPriority::Normal);
+    ll::memory::hook(lv[22], reinterpret_cast<ll::memory::FuncPtr>(&rsScDetour), &gRsScOrig, ll::memory::HookPriority::Normal);
+    note("vplog: hooked {} {}", lv[21], lv[22]); // the throwaway objects are kept (released, the code could unload)
+}
 static void runTrigger(std::string const& cmd, int arg) {
     auto client = ll::service::getClientInstance();
     if (!client) return note("trigger {}: no client instance", cmd);
@@ -1155,6 +1328,17 @@ static void runTrigger(std::string const& cmd, int arg) {
         return note("trigger slot: no split-screen player on controller {}", arg);
     }
     if (cmd == "camdump") gCamDump = 1;
+    if (cmd == "uisize") note("uisize: {}", gUiSize = arg);
+    if (cmd == "splitdir") client->getOptions().setSplitscreenDirection(arg); // test: 1 side by side, 0 top and bottom
+    if (cmd == "vplog") {
+        hookViewports();
+        gVpLog = arg;
+        if (!arg) {
+            std::lock_guard l(gVpMu);
+            for (auto& [k, c] : gVpSeen) note("vplog: {} : {}", k, c);
+            gVpSeen.clear();
+        }
+    }
     if (cmd == "framedump") gFrameDump = 1;
     if (cmd == "shskip") note("shskip: {}", gShSkip = arg);
     if (cmd == "cascdump") gCascadeDump = 1;
@@ -1162,6 +1346,40 @@ static void runTrigger(std::string const& cmd, int arg) {
     if (cmd == "watchst") armWatch();
     if (cmd == "viewnames") gViewNames = 2;
     if (cmd == "joinas") joinAs(game, arg, arg); // test: controller `arg` joins as split-screen player `arg` without the menu
+    if (cmd == "ptrlog") gPtrLog = arg;
+    if (cmd == "cohfix") note("cohfix: {}", gCohFix = arg);
+    if (cmd == "ptroff") note("ptroff: OreUI::Scene pointer x at +{:X}, ScreenView size at +{:X}", offsetof(OreUI::Scene, mCurrentPointerPositionX), offsetof(ScreenView, mSize));
+    if (cmd == "ptr") // research: each player's viewport (the mouse is mapped with its offset, see 4CCE060) and its part
+        for (auto& [id, c] : game.getClientInstanceMap())
+            if (c) {
+                auto& info = c->getViewportInfo();
+                Part  p{};
+                bool  has = arrangedPart(int(id), p);
+                note("ptr: p{} viewport size {} {} offset {} {}; part {} {} {} {} ({})", int(id) + 1, info.size->x, info.size->y,
+                     info.offset->x, info.offset->y, p.x, p.y, p.w, p.h, has);
+            }
+    if (cmd == "ptr") { // research: each player's Ore UI scenes and where they think the mouse pointer is
+        auto logStack = [](char const* what, int sub, ISceneStack* is) {
+            auto stack = static_cast<SceneStack*>(is);
+            for (auto& el : *stack->mScreenStack) {
+                AbstractScene* scene = static_cast<std::shared_ptr<AbstractScene>&>(el.mScene).get();
+                if (!scene) continue;
+                auto name = scene->getScreenName();
+                if (auto route = scene->getRoute(); !route.empty()) {
+                    auto s = static_cast<OreUI::Scene*>(scene);
+                    auto vt = *reinterpret_cast<uintptr_t* const*>(scene);
+                    note("ptr: {} p{} {} route {} pointer {} {} vtable {:X} slot25 {:X}", what, sub + 1, name, route, short(s->mCurrentPointerPositionX), short(s->mCurrentPointerPositionY), uintptr_t(vt) - gameBase(), vt[25] - gameBase());
+                } else note("ptr: {} p{} {}", what, sub + 1, name);
+            }
+        };
+        for (auto& [id, c] : game.getClientInstanceMap())
+            if (c) logStack("client", int(id), c->getClientSceneStack().get());
+        if (auto c = ll::service::getClientInstance()) logStack("main", 0, &c->getMainSceneStackInterface());
+    }
+    if (cmd == "gfx") { // test: the graphics mode option (1 fancy, 2 vibrant visuals), as if set in the settings
+        if (auto o = gGfxOption.load()) o->set(arg, false);
+        else note("gfx: option not seen yet");
+    }
     if (cmd == "vvmax") note("vvmax: {}", gVvMaxPlayers = arg);
     if (cmd == "gfxdump") { // research: the client's graphics-settings object (client+0x1A40) and its vtable
         auto inGame = [](uintptr_t v) { return v > gameBase() && v < gameBase() + 0x20000000; };
@@ -1191,14 +1409,33 @@ static void runTrigger(std::string const& cmd, int arg) {
         uintptr_t addr = 0;
         // "watchgui N" player N's pixel height; "watchgui N0OO" (N*1000 + offset) 8 bytes at that offset in its GuiData
         int who = arg >= 1000 ? arg / 1000 : arg, off = arg >= 1000 ? arg % 1000 : -1;
+        bool onUiObj  = arg >= 10000000; // "watchgui 1000OOOO": the shared UI object + offset
+        bool onClient = !onUiObj && arg >= 100000; // "watchgui N0OOOO": the client object instead (N*100000 + offset)
+        if (onClient) who = arg / 100000, off = arg % 100000;
+        if (onUiObj) who = 1;
         if (who > 0)
             if (auto client = ll::service::getClientInstance())
                 for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
                     if (c && int(sub) == who - 1)
-                        if (auto gui = c->getGuiData().get())
+                        if (arg >= 20000000) addr = gRrObj + (arg - 20000000);
+                        else if (onUiObj) addr = *reinterpret_cast<uintptr_t*>(gameBase() + 0x128C3048) + (arg - 10000000);
+                        else if (onClient) addr = uintptr_t(c.get()) + off;
+                        else if (auto gui = c->getGuiData().get())
                             addr = off < 0 ? uintptr_t(&gui->mScreenSizeData) + 12 : uintptr_t(gui.get()) + off;
         armGuiWatch(addr);
     }
+    if (cmd == "pxset") { // research "pxset OOHHHH": float HHHH at offset OO of players 2-4's GuiData
+        int off = arg / 10000, val = arg % 10000;
+        for (int i = 1; i < 4; ++i)
+            if (auto g = gGuiBySub[i].load()) *reinterpret_cast<float*>(uintptr_t(g) + off) = float(val);
+        note("pxset: +{:X} = {}", off, val);
+    }
+    if (cmd == "rres") // research "rres WWWWHHHH": the shared render size
+        if (auto o = *reinterpret_cast<void**>(gameBase() + 0x128C3048)) {
+            float size[2]{float(arg / 10000), float(arg % 10000)};
+            (*reinterpret_cast<void (***)(void*, float*)>(o))[0xF0 / 8](o, size);
+            note("rres: {}x{}", size[0], size[1]);
+        }
     if (cmd == "vpp3") note("vpp3: {}", gVpp3 = arg);
     if (cmd == "vpi3") note("vpi3: {}", gVpi3 = arg);
     if (cmd == "ssd3") gSsdDone = false, note("ssd3: {}", gSsd3 = arg);
@@ -1631,9 +1868,16 @@ static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint6
         if (seen.insert(line).second) note("{}", line);
     }
     // the game's pass for the empty fourth quarter (88891D) draws over the bottom right, where player 3 now is:
-    // shrink it to the window's last pixel
+    // move it past the window's bottom right corner, a few pixels big (VV crashes on a 1x1 view: no exposure mip levels)
     if (count == 4 && gSplitCount == 3 && gLayout3 && gFix3 & 4 && uintptr_t(_ReturnAddress()) - gameBase() == 0x88891D) {
-        *out = {0.999f, 0.999f, 0.001f, 0.001f};
+        *out = {1.f, 1.f, 0.01f, 0.01f};
+        return out;
+    }
+    // two or four players: the game's own halves or quarters, unless the screen picker moved someone
+    bool counted = int(count) == std::popcount(unsigned(gPresent.load()));
+    if (count == 2) gDirection = direction;
+    if ((count == 2 || count == 4) && counted && customCells(gPresent)) {
+        if (Part p; arrangedPart(int(id), p)) *out = {p.x, p.y, p.w, p.h};
         return out;
     }
     if (count != 3 || !gLayout3) return out;
@@ -1649,7 +1893,8 @@ static ViewRect* viewportDetour(void* self, ViewRect* out, SubClientId id, uint6
     // which player is which, from the game's quarter: top-left, top-right, bottom-left
     int  slot     = out->y >= 0.5f ? 2 : out->x >= 0.5f ? 1 : 0;
     bool vertical = direction == 1;
-    if (slot == 0) *out = vertical ? ViewRect{0, 0, 0.5f, 1} : ViewRect{0, 0, 1, 0.5f};
+    if (Part p; counted && arrangedPart(int(id), p)) *out = {p.x, p.y, p.w, p.h}; // as chosen in the screen picker
+    else if (slot == 0) *out = vertical ? ViewRect{0, 0, 0.5f, 1} : ViewRect{0, 0, 1, 0.5f};
     else if (vertical) *out = {0.5f, slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f};
     else *out = {slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f, 0.5f};
     gRects[int(id) & 3] = *out;
@@ -1707,6 +1952,7 @@ static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* sa
     ViewRect r = slot == 0   ? (vertical ? ViewRect{0, 0, 0.5f, 1} : ViewRect{0, 0, 1, 0.5f})
                : vertical    ? ViewRect{0.5f, slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f}
                              : ViewRect{slot == 1 ? 0.f : 0.5f, 0.5f, 0.5f, 0.5f};
+    if (Part p; std::popcount(unsigned(gPresent.load())) == 3 && arrangedPart(int(self->getClientSubId()), p)) r = {p.x, p.y, p.w, p.h};
     // whole pixels, as the game's own sizing gives
     info.size->x = std::floor(W * r.width), info.size->y = std::floor(H * r.height);
     info.offset->x = std::floor(W * r.x), info.offset->y = std::floor(H * r.y);
@@ -1735,10 +1981,12 @@ static void sizeDetour(IClientInstance* self, Vec2 const* screen, Vec2 const* sa
 // Each player's frame (4E0B490, found with a data breakpoint and Ghidra) shares one render context: +0x74 holds the
 // player being drawn, +0xA0 a GuiData that is always player 1's. Its pixel size sets the hand camera's aspect (4E0F610)
 // and a full-screen pass (53BF9C0), so players 2 and 3 were drawn with player 1's size. Point it at the drawn player's.
-static std::atomic<void*>  gGuiBySub[4]{};   // each player's GuiData, kept by the client thread
+
+static std::atomic<uintptr_t> gCtx{0}; // the shared render context, seen by frameDetour   // each player's GuiData, kept by the client thread
 static ll::memory::FuncPtr gFrameOriginal = nullptr;
 static uintptr_t frameDetour(Args8 a, Args8 ctx, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
     auto call = [&] { return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gFrameOriginal)(a, ctx, c, d, e, f, g, h); };
+    gCtx = ctx;
     if (!gCtxGui || !ctx) return call();
     auto  slot = reinterpret_cast<void**>(ctx + 0xA0);
     int   who  = *reinterpret_cast<uint8_t*>(ctx + 0x74);
@@ -1749,6 +1997,86 @@ static uintptr_t frameDetour(Args8 a, Args8 ctx, Args8 c, Args8 d, Args8 e, Args
         std::lock_guard      lock(m);
         if (seen.insert(who).second) note("frame: player {} context gui {} own {}", who + 1, *slot, own);
     }
+    // the shared UI object (global 0x1528C3048, given player 1's pixel size by the resize handler 947630 through its
+    // slot 0xF0): give it the drawn player's size around its frame
+    void* uiObj = (gFix3 & 384) && own ? *reinterpret_cast<void**>(gameBase() + 0x128C3048) : nullptr;
+    auto  setUi = [&](void* gui) {
+        uint64_t size = *reinterpret_cast<uint64_t*>(uintptr_t(gui) + 0x48);
+        (*reinterpret_cast<void (***)(void*, uint64_t*)>(uiObj))[0xF0 / 8](uiObj, &size);
+    };
+    if (static bool once = false; !once && gGuiBySub[0].load())
+        if (auto o = *reinterpret_cast<void***>(gameBase() + 0x128C3048)) {
+            once = true;
+            note("uiobj: {} vtable {:X} slot F0 {:X}", (void*)o, uintptr_t(*o) - gameBase(), uintptr_t((*reinterpret_cast<void***>(o))[30]) - gameBase());
+        }
+    if (uiObj && gGuiBySub[0].load() && (who != 0 || (gFix3 & 256))) setUi(own);
+    uintptr_t r;
+    if (!own || *slot == own) r = call();
+    else {
+        void* was = *slot;
+        *slot     = own;
+        r         = call();
+        *slot     = was;
+    }
+    if (uiObj && gGuiBySub[0].load() && who != 0 && !(gFix3 & 256)) setUi(gGuiBySub[0].load());
+    return r;
+}
+
+// research: the render-resolution holder the frame end fills from the shared UI object (C28CB10)
+static ll::memory::FuncPtr   gRrOriginal = nullptr;
+static void rrDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g) {
+    if (!gRrObj.exchange(a)) note("render resolution holder: {:X} size {}x{}", a, reinterpret_cast<short*>(d)[0], reinterpret_cast<short*>(d)[1]);
+    reinterpret_cast<void (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gRrOriginal)(a, b, c, d, e, f, g);
+}
+
+// One player's whole frame, world and interface (53FB910): after it, the shared UI object gets player 1's size back
+static ll::memory::FuncPtr gPlayerFrameOriginal = nullptr;
+static uintptr_t playerFrameDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    auto r = reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gPlayerFrameOriginal)(a, b, c, d, e, f, g, h);
+    if ((gFix3 & 1024) && gGuiBySub[0].load())
+        if (auto uiObj = *reinterpret_cast<void**>(gameBase() + 0x128C3048)) {
+            uint64_t size = *reinterpret_cast<uint64_t*>(uintptr_t(gGuiBySub[0].load()) + 0x48);
+            (*reinterpret_cast<void (***)(void*, uint64_t*)>(uiObj))[0xF0 / 8](uiObj, &size);
+        }
+    return r;
+}
+
+// The interface's projection (4CA9D50, found the same way) is built from the shared context's GuiData too: players 2
+// and 3's HUD was projected with player 1's interface size (half of it with player 1 on a half).
+static ll::memory::FuncPtr gUiProjOriginal = nullptr;
+// the game's thread-local "current client" scope (TLS + 0xCE8, set by 18D7760): its value, or 0
+static uintptr_t currentScope() {
+    static uint32_t* index = [] {
+        auto base = gameBase();
+        auto dos  = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        auto nt   = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        auto dir  = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+        auto tls  = reinterpret_cast<IMAGE_TLS_DIRECTORY64*>(base + dir.VirtualAddress);
+        return reinterpret_cast<uint32_t*>(tls->AddressOfIndex);
+    }();
+    auto blocks = reinterpret_cast<uintptr_t*>(__readgsqword(0x58));
+    auto block  = blocks ? blocks[*index] : 0;
+    return block ? *reinterpret_cast<uintptr_t*>(block + 0xCE8) : 0;
+}
+// 6607B50 (from 531324D) builds another interface projection from the shared context's GuiData: same swap
+static ll::memory::FuncPtr gUiPassOriginal = nullptr;
+static uintptr_t uiPassDetour(Args8 a, Args8 b, Args8 c, Args8 d, Args8 e, Args8 f, Args8 g, Args8 h) {
+    auto call = [&] { return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gUiPassOriginal)(a, b, c, d, e, f, g, h); };
+    uintptr_t ctx = gCtx;
+    if (!gCtxGui || !ctx) return call();
+    auto  slot = reinterpret_cast<void**>(ctx + 0xA0);
+    int   who  = *reinterpret_cast<uint8_t*>(ctx + 0x74);
+    if (int m = gCtxGui; m >= 20) who = m - 20; // research "ctxgui 2N": always player N+1 here
+    else if (m >= 10) return call();
+    void* own  = who < 4 ? gGuiBySub[who].load() : nullptr;
+    {
+        static std::set<std::string> seen;
+        static std::mutex            m;
+        auto line = fmt::format("uipass: a {:X} who {} scope {:X} clients {} {} {}", a, who, currentScope(), gClientBySub[0].load(),
+                                gClientBySub[1].load(), gClientBySub[2].load());
+        std::lock_guard lock(m);
+        if (seen.size() < 30 && seen.insert(line).second) note("{}", line);
+    }
     if (!own || *slot == own) return call();
     void* was = *slot;
     *slot     = own;
@@ -1756,21 +2084,48 @@ static uintptr_t frameDetour(Args8 a, Args8 ctx, Args8 c, Args8 d, Args8 e, Args
     *slot     = was;
     return r;
 }
-
-// The interface's projection (4CA9D50, found the same way) is built from the shared context's GuiData too: players 2
-// and 3's HUD was projected with player 1's interface size (half of it with player 1 on a half).
-static ll::memory::FuncPtr gUiProjOriginal = nullptr;
 static void uiProjDetour(uintptr_t ctx) {
     auto call = [&] { reinterpret_cast<void (*)(uintptr_t)>(gUiProjOriginal)(ctx); };
     if (!gCtxGui || !ctx) return call();
     auto  slot = reinterpret_cast<void**>(ctx + 0xA0);
     int   who  = *reinterpret_cast<uint8_t*>(ctx + 0x74);
+    if (int m = gCtxGui; m >= 10 && m < 20) who = m - 10; // research "ctxgui 1N": always player N+1 here
+    else if (m >= 20) return call();
     void* own  = who < 4 ? gGuiBySub[who].load() : nullptr;
-    if (!own || *slot == own) return call();
-    void* was = *slot;
-    *slot     = own;
-    call();
-    *slot = was;
+    { // research: what each call sees, the first 12 distinct
+        static std::set<std::string> seen;
+        static std::mutex            m;
+        auto line = fmt::format("uiproj: ctx {:X} who {} gui {} own {}", ctx, who, *slot, own);
+        std::lock_guard lock(m);
+        if (seen.size() < 12 && seen.insert(line).second) note("{}", line);
+    }
+    // the shared UI object (see frameDetour) gets the drawn player's pixel size for this projection, then player 1's back
+    auto uiObj = (gFix3 & 512) && own && gGuiBySub[0].load() ? *reinterpret_cast<void**>(gameBase() + 0x128C3048) : nullptr;
+    auto setUi = [&](void* gui) {
+        uint64_t size = *reinterpret_cast<uint64_t*>(uintptr_t(gui) + 0x48);
+        (*reinterpret_cast<void (***)(void*, uint64_t*)>(uiObj))[0xF0 / 8](uiObj, &size);
+    };
+    if (uiObj) setUi(own);
+    // the interface is drawn into a target of player 1's pixel size and copied 1:1, so a smaller player's projection
+    // covers its share of that target: interface size * own pixels / player 1's pixels
+    void* first = gGuiBySub[0].load();
+    float keep[2]{};
+    bool  shrink = (gFix3 & 2048) && own && first && own != first;
+    auto  ui     = own ? reinterpret_cast<float*>(uintptr_t(own) + 0x50) : nullptr;
+    if (shrink) {
+        auto px = reinterpret_cast<float*>(uintptr_t(own) + 0x48), px1 = reinterpret_cast<float*>(uintptr_t(first) + 0x48);
+        keep[0] = ui[0], keep[1] = ui[1];
+        if (px1[0] > 0 && px1[1] > 0) ui[0] *= px[0] / px1[0], ui[1] *= px[1] / px1[1];
+    }
+    if (!own || *slot == own) call();
+    else {
+        void* was = *slot;
+        *slot     = own;
+        call();
+        *slot = was;
+    }
+    if (shrink) ui[0] = keep[0], ui[1] = keep[1];
+    if (uiObj) setUi(gGuiBySub[0].load());
 }
 
 static void pollTrigger() {
@@ -1782,6 +2137,16 @@ static void pollTrigger() {
     static int tick   = 0;
     auto       client = ll::service::getClientInstance();
     gInWorld          = client && ll::service::getLevel();
+    {
+        uint16_t w = 0, h = 0; // players 2-4 (player 1's GuiData lives as long as the game: endFrame reads it itself)
+        if (client)
+            for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
+                if (void* gui = c && sub != SubClientId::PrimaryClient ? c->getGuiData().get() : nullptr) {
+                    auto px = reinterpret_cast<float const*>(uintptr_t(gui) + 0x48);
+                    w = std::max(w, uint16_t(px[0])), h = std::max(h, uint16_t(px[1]));
+                }
+        gOthersPx = w | uint32_t(h) << 16;
+    }
     auto       window = GetForegroundWindow();
     DWORD      pid    = 0;
     GetWindowThreadProcessId(window, &pid);
@@ -1881,7 +2246,12 @@ static void pollTrigger() {
         }
         for (int i = 0; i < 4; ++i) gGuiBySub[i] = nullptr;
         for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
-            if (c && int(sub) >= 0 && int(sub) < 4) gGuiBySub[int(sub)] = c->getGuiData().get();
+            if (c && int(sub) >= 0 && int(sub) < 4) gGuiBySub[int(sub)] = c->getGuiData().get(), gClientBySub[int(sub)] = c.get();
+        {
+            int present = 0;
+            for (int i = 0; i < 4; ++i) present |= gGuiBySub[i].load() ? 1 << i : 0;
+            if (gPresent.exchange(present) != present) gResize = true; // everyone's part is worked out again
+        }
         // when the number of players changes, every player's interface size is worked out again: with three players
         // player 1 keeps the same half as with two, so the game would not recalculate it (see GuiScaleHook)
         if (static int lastCount = 0; gSplitCount != lastCount || gResize.exchange(false)) {
@@ -3476,6 +3846,42 @@ static void spanMonitors(bool on) {
     }
 }
 
+// research: who reads a player's viewport (getViewportInfo, getNormalizedViewportSize, getNormalizedUICursorTransform);
+// each caller logged once
+template <int K>
+static uintptr_t viewGetDetour(Args8 a, Args8 b, Args8 c, Args8 d) {
+    static char const* names[] = {"getViewportInfo", "getNormalizedViewportSize", "getNormalizedUICursorTransform"};
+    auto               from    = uintptr_t(_ReturnAddress()) - gameBase();
+    {
+        static std::mutex                 m;
+        static std::set<uintptr_t>        seen;
+        std::lock_guard                   lock(m);
+        if (seen.size() < 64 && seen.insert(from).second) note("viewget: {} from {:X} client {:X}", names[K], from, uintptr_t(a));
+    }
+    return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8)>(gCfg[names[K]].origin)(a, b, c, d);
+}
+// cohtml (Ore UI) View::MouseEvent, in cohtml.WindowsDesktop.dll at rva 557960 (this, MouseEventData const*, ...): Ore UI
+// menus (settings) get the mouse here in window pixels, as if the player's part started at the window's top left.
+// Here x, y (ints at +8, +0xC) are moved by player 1's offset (the view is the size of player 1's part); "cohfix 0" leaves
+// them, "ptrlog N" logs the events.
+static ll::memory::FuncPtr gCohMouseOrig = nullptr;
+static uintptr_t cohMouseDetour(Args8 view, Args8 data, Args8 c, Args8 d, Args8 e) { // e: 5th argument, read at [rbp+0x7f]
+    auto orig = reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8)>(gCohMouseOrig);
+    if (!data) return orig(view, data, c, d, e);
+    auto in = reinterpret_cast<int const*>(data);
+    if (gPtrLog > 0 && gPtrLog-- > 0)
+        note("ptrlog: cohtml view {:X} mouse {} {} {} {} {} {} {} {}", uintptr_t(view), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7]);
+    auto client = ll::service::getClientInstance();
+    if (!gCohFix || !client || !client->isSplitScreenActive()) return orig(view, data, c, d, e);
+    auto& info = client->getViewportInfo();
+    int   copy[16];
+    std::memcpy(copy, in, sizeof(copy));
+    copy[2] -= int(info.offset->x), copy[3] -= int(info.offset->y);
+    if (gPtrLog > 0 && gPtrLog-- > 0) note("ptrlog: cohtml now {} {}", copy[2], copy[3]);
+    // a point outside player 1's part is not on their menu (another player's screen is there)
+    if (copy[2] < 0 || copy[3] < 0 || copy[2] >= info.size->x || copy[3] >= info.size->y) return 1;
+    return orig(view, reinterpret_cast<Args8>(copy), c, d, e);
+}
 // ClientInstance::setViewportInfo: while the window spans, players 1 and 2 get their screen's rectangle.
 static void setViewportDetour(void* self, mce::ViewportInfo const& info) {
     auto original = reinterpret_cast<void (*)(void*, mce::ViewportInfo const&)>(gCfg["setViewportInfo"].origin);
@@ -4443,7 +4849,7 @@ static void gameUpdateDetour(void* self) {
     for (auto& task : tasks) task();
 }
 
-enum class MenuAct { Nothing, Swap, Kick, FreePad, Join, Account, LoginXbox, TakeOver, Horizontal, Vertical };
+enum class MenuAct { Nothing, Swap, Kick, FreePad, Join, Account, LoginXbox, TakeOver, Screens };
 struct MenuItem {
     MenuAct act = MenuAct::Nothing, square = MenuAct::Nothing;
     int     value = -1;
@@ -4457,7 +4863,6 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
     if (!client || overlay::isOpen(pad)) return;
     auto& game     = client->getMinecraftGame();
     auto  clients  = game.getClientInstanceMap();
-    bool  vertical = int(client->getOptions().getSplitscreenDirection()) == 1;
     if (who < 0 && account::own::controllerSignedIn(controller)) { // it is asked again, its account first in the list
         account::own::signOutController(controller);
         note("menu: controller {} played as an account: it is asked again", controller);
@@ -4546,8 +4951,8 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
         else if (who != 0 && (!here || sub == who)) addNotPlaying(Act::Join, sub, localName(clients, sub, true));
     }
     add(1, {.kind = Row::Kind::Header, .text = tr("splitscreen.header.layout")}, {});
-    add(1, {.kind = Row::Kind::Radio, .text = tr("splitscreen.layout.top"), .on = !vertical}, {Act::Horizontal});
-    add(1, {.kind = Row::Kind::Radio, .text = tr("splitscreen.layout.side"), .on = vertical}, {Act::Vertical});
+    if (who >= 0 && std::popcount(unsigned(gPresent.load())) >= 2) // where on the window this player is
+        add(1, {.kind = Row::Kind::Button, .text = tr("splitscreen.layout.screen")}, {Act::Screens});
     if (who >= 0)
         for (int t = 0; t < 2; ++t) add(t, {.kind = Row::Kind::Primary, .text = tr("splitscreen.done")}, {});
     else menu.tabs.pop_back(), items[1].clear();
@@ -4582,6 +4987,76 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
         ll::thread::ClientThreadExecutor::getDefault().executeAfter([number] { overlay::close(number); }, std::chrono::seconds(10));
 }
 
+// The screen picker of player `who` (Settings, "Choose your screen"): the window's four quarters with the players'
+// parts. The d-pad picks a quarter and A takes it (see takeQuarter). With fewer than four players X switches to the
+// halves: A takes one and moves whoever is there (see takeHalf); X again: back. Then (or with B) the player's menu is back.
+static void openScreenPicker(int controller, int pad, int who, int row) {
+    auto client = ll::service::getClientInstance();
+    if (!client || who < 0 || overlay::isOpen(pad)) return;
+    auto clients = client->getMinecraftGame().getClientInstanceMap();
+    int  present = gPresent, n = std::popcount(unsigned(present));
+    if (n < 2 || !(present >> who & 1)) return openPlayersMenu(controller, pad, who, 1, row);
+    int now[4];
+    resolveCells(present, now);
+    std::vector<std::array<int, 4>> choices;
+    overlay::Menu                   menu;
+    menu.title = tr("splitscreen.title.screen");
+    auto add   = [&](int (&cells)[4], int group) {
+        std::vector<overlay::Box> boxes;
+        for (int sub = 0; sub < 4; ++sub)
+            if (cells[sub]) {
+                Part p = partOf(cells[sub]);
+                boxes.push_back({p.x, p.y, p.w, p.h, sub + 1, packPicture("textures/splitscreen/arrow"), playerColor(sub), sub == who});
+            }
+        menu.screens.push_back(std::move(boxes));
+        menu.groups.push_back(group);
+        choices.push_back({cells[0], cells[1], cells[2], cells[3]});
+    };
+    int mine = now[who];
+    for (int q = 0; q < 4; ++q) { // group 0: a quarter
+        int cells[4]{now[0], now[1], now[2], now[3]};
+        takeQuarter(cells, who, q);
+        if (q == std::countr_zero(unsigned(mine))) menu.screen = int(choices.size());
+        if (cells[who] == mine) menu.start = int(choices.size()); // already there
+        add(cells, 0);
+    }
+    if (n < 4) { // group 1: a half
+        int side = currentSide(); // the half shown first: this player's, else one with its quarter
+        for (int s = 0; s < 4; ++s)
+            if (kHalves[s] == mine || ((kHalves[s] & mine) && (s & 2) == (side & 2) && std::popcount(unsigned(mine)) == 1)) side = s;
+        for (int s = 0; s < 4; ++s) {
+            int cells[4]{now[0], now[1], now[2], now[3]};
+            takeHalf(cells, who, kHalves[s]);
+            if (s == side) menu.otherScreen = int(choices.size());
+            if (kHalves[s] == mine) menu.start = int(choices.size());
+            add(cells, 1);
+        }
+        menu.xLabel = tr("splitscreen.screen.big");
+    }
+    if (auto it = clients.find(SubClientId(who)); it != clients.end() && it->second)
+        if (auto gui = it->second->getGuiData().get(); gui && float(gui->mGuiScale) > 0)
+            menu.scale = std::max(float(gui->mGuiScale), gWholeGuiScale);
+    playerArea(clients, who, menu.area);
+    gPlayerMenu[pad] = who;
+    holdPlayer(controller, true);
+    overlay::open(pad, std::move(menu), [=](int t, int c, bool) {
+        onGameThread([=] {
+            ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+                [controller, pad] {
+                    if (!overlay::isOpen(pad)) holdPlayer(controller, false);
+                },
+                std::chrono::milliseconds(300)
+            );
+            if (t == 0 && c >= 0 && c < int(choices.size())) {
+                for (int i = 0; i < 4; ++i) gCellsOf[i] = choices[c][i];
+                gResize = true;
+                note("menu: player {} picked cells {} {} {} {} ({} players)", who + 1, choices[c][0], choices[c][1], choices[c][2], choices[c][3], n);
+            }
+            openPlayersMenu(controller, pad, who, 1, row);
+        });
+    });
+}
+
 // What a pick in the menu does (see openPlayersMenu).
 static void runPick(int controller, int pad, int who, MenuItem item, MenuAct act, int t, int r) {
     using Act = MenuAct;
@@ -4598,10 +5073,7 @@ static void runPick(int controller, int pad, int who, MenuItem item, MenuAct act
             if (who < 0 && (act == Act::Join || act == Act::Account || act == Act::LoginXbox))
                 gJoiningPad[pad] = std::chrono::steady_clock::now();
             switch (act) {
-            case Act::Horizontal:
-            case Act::Vertical:
-                c->getOptions().setSplitscreenDirection(act == Act::Vertical ? 1 : 0);
-                return openPlayersMenu(controller, pad, who, t, r);
+            case Act::Screens: return openScreenPicker(controller, pad, who, r);
             case Act::Swap: { // this controller plays as that player; theirs (if any) comes here
                 auto it = clients.find(SubClientId(item.value));
                 if (it == clients.end() || !it->second) return;
@@ -4695,8 +5167,16 @@ static void deviceCallbackDetour(uint64_t token, void* context, void* device, ui
     void*      user    = nullptr;
     bool const connecting = pad && handler && (now & 1) && !(before & 1); // GameInputDeviceConnected
     bool const chosen     = tUserForDevice != nullptr; // the controller belongs to a second account: no lending
+    // The lock is only tried for a while: a game thread can hold it while it waits on GameInput, which waits on this
+    // callback, and that froze the game. Without it the controller simply goes where the game puts it.
+    auto tryLock = [&](std::unique_lock<std::remove_reference_t<decltype(*handler->mPlayerInputsLock)>>& lock) {
+        for (int i = 0; i < 100 && !lock.try_lock(); ++i) Sleep(1);
+        if (!lock.owns_lock()) note("device {}: controller slots busy, left to the game", device ? deviceName(device) : "?");
+        return lock.owns_lock();
+    };
     if (connecting && !chosen) {
-        std::lock_guard lock(*handler->mPlayerInputsLock);
+        std::unique_lock lock(*handler->mPlayerInputsLock, std::defer_lock);
+        if (!tryLock(lock)) goto noLending;
         auto&           inputs = *handler->mPlayerInputs;
         // The user handle is the first field of XsapiHandle (the game's own code tests it there).
         auto userOf = [](GameCorePlayerInput& in) { return reinterpret_cast<void**>(&in.mMappedUser); };
@@ -4721,11 +5201,14 @@ static void deviceCallbackDetour(uint64_t token, void* context, void* device, ui
                     break;
                 }
     }
+noLending:
     tHideUser = pad && !chosen;
     gDeviceCallback(token, context, device, time, now, before);
     tHideUser = false;
     if (lentTo || hiddenFirst) {
-        std::lock_guard lock(*handler->mPlayerInputsLock);
+        // shortcut: if the lock stays busy the user is put back without it (one aligned pointer store), better than a freeze
+        std::unique_lock lock(*handler->mPlayerInputsLock, std::defer_lock);
+        tryLock(lock);
         if (lentTo && *lentTo == user) *lentTo = nullptr;
         if (hiddenFirst && !*hiddenFirst) *hiddenFirst = user;
     }
@@ -4939,10 +5422,12 @@ static LONG CALLBACK exceptionLogger(EXCEPTION_POINTERS* info) {
             seen.clear(), run = gGuiWatch;
         }
         auto                       rip = info->ContextRecord->Rip - gameBase();
+        uintptr_t                  ctx = gCtx;
+        int                        drawn = ctx ? *reinterpret_cast<uint8_t*>(ctx + 0x74) : -1;
         bool                       fresh;
         {
             std::lock_guard lock(m);
-            fresh = seen.size() < 60 && seen.insert(rip).second;
+            fresh = seen.size() < 80 && seen.insert(rip * 8 + uintptr_t(drawn & 7)).second;
         }
         if (fresh) {
             void*       frames[16];
@@ -4950,7 +5435,7 @@ static LONG CALLBACK exceptionLogger(EXCEPTION_POINTERS* info) {
             std::string where;
             for (USHORT i = 0; i < n; ++i)
                 if (auto a = uintptr_t(frames[i]); a >= gameBase() && a < gameBase() + 0x13847000) where += fmt::format(" {:X}", a - gameBase());
-            note("watchgui: rip {:X} thread {} at{}", rip, GetCurrentThreadId(), where);
+            note("watchgui: rip {:X} drawing player {} at{}", rip, drawn + 1, where);
         }
         info->ContextRecord->Dr6 = 0;
         return EXCEPTION_CONTINUE_EXECUTION;
@@ -5030,9 +5515,18 @@ bool MyMod::enable() {
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4E0B490), fn(&frameDetour), &gFrameOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("frame hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x53FB910), fn(&playerFrameDetour),
+                             &gPlayerFrameOriginal, ll::memory::HookPriority::Normal) == 0)
+            note("player frame hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xC28CB10), fn(&rrDetour), &gRrOriginal,
+                             ll::memory::HookPriority::Normal) == 0)
+            note("render resolution hooked");
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4CA9D50), fn(&uiProjDetour), &gUiProjOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("interface projection hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6607B50), fn(&uiPassDetour), &gUiPassOriginal,
+                             ll::memory::HookPriority::Normal) == 0)
+            note("interface pass hooked");
     }
     if (auto slot = findSlot(static_cast<IClientInstance*>(client.as_ptr()), &IClientInstance::getNormalizedViewportSize,
                              "getNormalizedViewportSize")) {
@@ -5086,6 +5580,9 @@ bool MyMod::enable() {
     hookSlot(&game, &IMinecraftGame::addSubClientInstanceAndAssociateToUser, fn(&joinRequestDetour),
              "addSubClientInstanceAndAssociateToUser");
     hookSlot(client.as_ptr(), &IClientInstance::setViewportInfo, fn(&setViewportDetour), "setViewportInfo");
+    hookSlot(client.as_ptr(), &IClientInstance::getViewportInfo, fn(&viewGetDetour<0>), "getViewportInfo");
+    hookSlot(client.as_ptr(), &IClientInstance::getNormalizedViewportSize, fn(&viewGetDetour<1>), "getNormalizedViewportSize");
+    hookSlot(client.as_ptr(), &IClientInstance::getNormalizedUICursorTransform, fn(&viewGetDetour<2>), "getNormalizedUICursorTransform");
     hookSlot(&game, &IMinecraftGame::update, fn(&gameUpdateDetour), "update");
     { // experiment: where the renderer's functions are in the game (our import stubs jump there)
         auto real = [](void* p) {
@@ -5102,7 +5599,23 @@ bool MyMod::enable() {
         auto b = ll::memory::resolveIdentifier<void (GameRenderer::*)(mce::RenderContext&, bool)>(&GameRenderer::createRenderGraph);
         note("vv: renderCurrentFrame at rva {:X} (stub {:02X}), createRenderGraph at rva {:X}", real(a),
              fmt::join(static_cast<uint8_t const*>(static_cast<void*>(a)), static_cast<uint8_t const*>(static_cast<void*>(a)) + 12, " "), real(b));
+        { // research: the hops from our stub for ScreenView::_handlePointerLocation (the last one in the game is the function)
+            auto c = reinterpret_cast<uint8_t const*>(ll::memory::resolveIdentifier<void (ScreenView::*)(glm::vec2 const&, FocusImpact, bool, bool)>(&ScreenView::_handlePointerLocation));
+            for (int i = 0; i < 4 && c; ++i) {
+                note("ptr: hop {} at {:X} (rva {:X})", i, uintptr_t(c), uintptr_t(c) - gameBase());
+                if (c[0] == 0xFF && c[1] == 0x25) c = *reinterpret_cast<uint8_t const* const*>(c + 6 + *reinterpret_cast<int32_t const*>(c + 2));
+                else if (c[0] == 0xE9) c = c + 5 + *reinterpret_cast<int32_t const*>(c + 1);
+                else if (c[0] == 0x48 && c[1] == 0xFF && c[2] == 0x25) c = *reinterpret_cast<uint8_t const* const*>(c + 7 + *reinterpret_cast<int32_t const*>(c + 3));
+                else break;
+            }
+        }
     }
+    if (auto coh = reinterpret_cast<uintptr_t>(GetModuleHandleW(L"cohtml.WindowsDesktop.dll"))) // 1.26.60 only
+        ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(coh + 0x557960), reinterpret_cast<ll::memory::FuncPtr>(&cohMouseDetour), &gCohMouseOrig,
+                         ll::memory::HookPriority::Normal);
+    else note("ptr: cohtml not loaded yet");
+    ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4CCE060), reinterpret_cast<ll::memory::FuncPtr>(&scenePtrDetour),
+                     &gScenePtrOrig, ll::memory::HookPriority::Normal); // research, 1.26.60 only
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6BFBBF0), reinterpret_cast<ll::memory::FuncPtr>(&declarePassesDetour),
                      &gDeclareOrig, ll::memory::HookPriority::Normal);
     ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x5359660), reinterpret_cast<ll::memory::FuncPtr>(&shadowCamDetour),
