@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-12
+
+Choose your own part of the screen, and three players fill the whole window.
+
+### Added
+
+- **Choose your screen** (Split screen menu > Settings): pick the quarter you play in with the d-pad and A, or, with fewer than 4 players, a half with X. Whoever is there moves to a free quarter next to it; a part nobody plays in stays black.
+
+### Changed
+
+- **Three players use the whole window**: player 1 gets the half the game left black, and every player's interface (HUD, menus) is sized for their own part.
+
+### Fixed
+
+- **The mouse in Settings and the other new-style menus** clicks where it points when player 1 is not in the top left part of the screen.
+- **No freeze after a controller moves to another player** (Swap in the Split screen menu), followed by removing players: controllers, mouse and keyboard stopped responding.
+- **No crash when leaving a world** with three players.
+- **Vibrant Visuals with three players** no longer crashes.
+
 ## [2.2.0] - 2026-12-09
 
 ### Added
@@ -195,7 +214,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.2.0...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.3.0...HEAD
+[2.3.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.1.0...v2.2.0
 [2.1.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.0.0...v2.1.0
 [2.0.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v1.4.0...v2.0.0
