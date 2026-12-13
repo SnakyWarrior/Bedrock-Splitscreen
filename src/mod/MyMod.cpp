@@ -2152,6 +2152,25 @@ static void oreRenderDetour(uintptr_t view, uintptr_t ctx) {
     call();
     *slot = was;
 }
+// The crosshair is drawn every frame, straight on the screen, while the rest of the HUD is redrawn for one player per frame
+// and kept. The renderer (BBC91B0) takes one interface projection per frame, the one of the player being redrawn, and uses
+// it for every player's view (made by BC55D90, called at BBC9733): with different interface sizes the crosshairs jumped
+// between two places. Give each view the projection of its own player's interface size, as last drawn by uiProjDetour.
+static std::atomic<uint64_t>  gUiSizeBySub[4]{}; // two floats: interface width and height
+static ll::memory::FuncPtr    gMakeViewOriginal = nullptr;
+static uintptr_t makeViewDetour(Args8 out, Args8 rect, Args8 camera, Args8 view, Args8 proj, Args8 f, Args8 g, Args8 h, Args8 i) {
+    float own[16];
+    if (uintptr_t(_ReturnAddress()) - gameBase() == 0xBBC9738) {
+        auto who  = *reinterpret_cast<uint8_t const*>(camera - 0x18); // the camera's id: the player
+        auto size = who < 4 ? std::bit_cast<std::array<float, 2>>(gUiSizeBySub[who].load()) : std::array<float, 2>{};
+        if (size[0] > 0 && size[1] > 0) {
+            std::memcpy(own, reinterpret_cast<void const*>(proj), sizeof(own));
+            own[0] = 2 / size[0], own[5] = -2 / size[1];
+            proj = uintptr_t(own);
+        }
+    }
+    return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gMakeViewOriginal)(out, rect, camera, view, proj, f, g, h, i);
+}
 static void uiProjDetour(uintptr_t ctx) {
     auto call = [&] { reinterpret_cast<void (*)(uintptr_t)>(gUiProjOriginal)(ctx); };
     if (!gCtxGui || !ctx) return call();
@@ -2167,6 +2186,7 @@ static void uiProjDetour(uintptr_t ctx) {
         std::lock_guard lock(m);
         if (seen.size() < 12 && seen.insert(line).second) note("{}", line);
     }
+    if (own) gUiSizeBySub[who] = *reinterpret_cast<uint64_t const*>(uintptr_t(own) + 0x50);
     // the shared UI object (see frameDetour) gets the drawn player's pixel size for this projection, then player 1's back
     auto uiObj = (gFix3 & 512) && own && gGuiBySub[0].load() ? *reinterpret_cast<void**>(gameBase() + 0x128C3048) : nullptr;
     auto setUi = [&](void* gui) {
@@ -5645,6 +5665,9 @@ bool MyMod::enable() {
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4CA9D50), fn(&uiProjDetour), &gUiProjOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("interface projection hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC55D90), fn(&makeViewDetour), &gMakeViewOriginal,
+                             ll::memory::HookPriority::Normal) == 0)
+            note("interface view hooked");
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x52CDD40), fn(&oreRenderDetour), &gOreRenderOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("ore ui render hooked");

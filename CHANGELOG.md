@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.3] - 2026-12-13
+
+One steady crosshair per player.
+
+### Fixed
+
+- **The crosshair no longer flickers between two places** when the players have different interface sizes: each player's is drawn with their own size.
+
 ## [2.4.2] - 2026-12-13
 
 The mod loads on Linux again.
@@ -246,7 +254,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.2...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.3...HEAD
+[2.4.3]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.3.0...v2.4.0

@@ -23,7 +23,7 @@ if not has_config("vs_runtime") then
 end
 
 target("SplitScreenMod")
-    set_version("2.4.2")
+    set_version("2.4.3")
     add_rules("@levibuildscript/linkrule")
     add_rules("@levibuildscript/modpacker")
     if is_plat("windows") then
