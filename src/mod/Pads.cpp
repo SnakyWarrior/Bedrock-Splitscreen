@@ -45,7 +45,7 @@ int homeButton(uint16_t vid, uint16_t pid) {
 uint16_t toButtons(GameInputGamepadState const& g) {
     uint16_t b = 0;
     auto     on = [&](GameInputGamepadButtons from, uint16_t to) { b |= (g.buttons & from) ? to : 0; };
-    on(GameInputGamepadMenu, kStart), on(GameInputGamepadA, kA), on(GameInputGamepadB, kB), on(GameInputGamepadX, kX);
+    on(GameInputGamepadMenu, kStart), on(GameInputGamepadView, kView), on(GameInputGamepadA, kA), on(GameInputGamepadB, kB), on(GameInputGamepadX, kX);
     on(GameInputGamepadDPadUp, kUp), on(GameInputGamepadDPadDown, kDown), on(GameInputGamepadDPadLeft, kLeft);
     on(GameInputGamepadDPadRight, kRight), on(GameInputGamepadLeftShoulder, kLB), on(GameInputGamepadRightShoulder, kRB);
     // the left stick pushed far counts as the d-pad
@@ -55,9 +55,19 @@ uint16_t toButtons(GameInputGamepadState const& g) {
 }
 uint16_t toButtons(XINPUT_GAMEPAD const& g) { // the mod's button bits are XInput's
     constexpr int pushed = int(0.6f * 32767);
-    return uint16_t((g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kLB | kRB | kHome | kA | kB | kX))
+    return uint16_t((g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kView | kLB | kRB | kHome | kA | kB | kX))
                     | (g.sThumbLY > pushed ? kUp : 0) | (g.sThumbLY < -pushed ? kDown : 0) | (g.sThumbLX < -pushed ? kLeft : 0)
                     | (g.sThumbLX > pushed ? kRight : 0));
+}
+
+// Home never arrives where something else keeps it (Steam's Big Picture, SteamOS): View (Select, -) held for 1.5 seconds
+// counts as Home too. `pad` is the state just read; called at every poll, on the controllers' thread.
+void holdViewIsHome(Pad& pad) {
+    static std::chrono::steady_clock::time_point since[kMaxPads]{};
+    auto                                         now = std::chrono::steady_clock::now();
+    if (!(pad.buttons & kView)) since[pad.index] = {};
+    else if (since[pad.index] == std::chrono::steady_clock::time_point{}) since[pad.index] = now;
+    else if (now - since[pad.index] >= std::chrono::milliseconds(1500)) pad.buttons |= kHome;
 }
 
 // Without GameInput: XInput pads only, with the vendor and product id from XInputGetCapabilitiesEx (ordinal 108).
@@ -91,6 +101,7 @@ void pollXInput() {
                 pad              = gPads[i];
                 onPress          = gOnPress;
             }
+            if (pad.index >= 0) holdViewIsHome(pad);
             uint16_t pressed = pad.buttons & ~last[i];
             last[i]          = pad.buttons;
             if (pressed && onPress) onPress(pad, pressed);
@@ -231,6 +242,7 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                     pad     = gPads[i];
                     onPress = gOnPress;
                 }
+                if (pad.index >= 0) holdViewIsHome(pad);
                 uint16_t pressed = pad.buttons & ~last[i];
                 last[i]          = pad.buttons;
                 if (pressed && onPress) onPress(pad, pressed);

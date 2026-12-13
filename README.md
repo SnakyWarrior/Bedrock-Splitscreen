@@ -62,7 +62,7 @@ Minecraft Bedrock already contains split-screen (it is used on Xbox), but the Wi
 1. Start the game and enter a world (with keyboard and mouse, or a controller).
 2. Press Start on another controller. **Choose your player** opens: pick who plays with that controller.
 3. Repeat for players 3 and 4.
-4. Press **Home** (the Xbox / PS / Switch button) on a player's controller to open the Split screen menu: change the layout, swap or remove players. LB / RB switch tabs, A picks, B closes.
+4. Press **Home** (the Xbox / PS / Switch button), or hold **Select** (View / Share / -) for a second and a half, on a player's controller to open the Split screen menu: change the layout, swap or remove players. LB / RB switch tabs, A picks, B closes.
 
 To leave, press the red X next to the player in the Split screen menu, or unplug or switch off that controller: the "Controller lost connection" prompt counts down, and after 20 seconds the player is removed. Plug a controller back in before that to pick up the player again.
 

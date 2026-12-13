@@ -4962,6 +4962,8 @@ static void onGameThread(std::function<void()> task) {
 }
 static void gameUpdateDetour(void* self) {
     reinterpret_cast<void (*)(void*)>(gCfg["update"].origin)(self);
+    // a join menu's 10 s are up. Not an executeAfter: that counts level ticks, which run once per player (5 s with two)
+    overlay::closeExpired();
     std::vector<std::function<void()>> tasks;
     {
         std::lock_guard lock(gGameTasksLock);
@@ -5089,8 +5091,7 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
 
     note("menu: controller {} (XInput pad {}) opens the menu{}", controller, pad, who < 0 ? " to join" : fmt::format(" of player {}", who + 1));
     holdPlayer(controller, true);
-    bool timed  = menu.closesAt != 0;
-    int  number = overlay::open(pad, std::move(menu), [=](int t, int r, bool square) {
+    overlay::open(pad, std::move(menu), [=](int t, int r, bool square) {
         onGameThread([=] {
             // the player moves again a moment later, so the button that closed the menu does not reach the game
             ll::thread::ClientThreadExecutor::getDefault().executeAfter(
@@ -5113,8 +5114,6 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
             runPick(controller, pad, who, item, act, t, r);
         });
     });
-    if (timed) // nobody chosen in time: it closes, and the controller can press Start again
-        ll::thread::ClientThreadExecutor::getDefault().executeAfter([number] { overlay::close(number); }, std::chrono::seconds(10));
 }
 
 // The screen picker of player `who` (Settings, "Choose your screen"): the window's four quarters with the players'

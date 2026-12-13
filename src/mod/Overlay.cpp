@@ -898,16 +898,26 @@ int open(int pad, Menu menu, Pick pick) {
     return o.number;
 }
 
-void close(int number) {
+template <class Which>
+static void closeIf(Which which) {
     std::vector<Pick> fire;
     {
         std::lock_guard lock(gLock);
         for (auto it = gOpen.begin(); it != gOpen.end();)
-            if (!number || it->second.number == number) fire.push_back(std::move(it->second.pick)), it = gOpen.erase(it);
+            if (which(it->second)) fire.push_back(std::move(it->second.pick)), it = gOpen.erase(it);
             else ++it;
     }
     for (auto& f : fire)
         if (f) f(-1, -1, false);
+}
+
+void close(int number) {
+    closeIf([&](auto& open) { return !number || open.number == number; });
+}
+
+void closeExpired() {
+    auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    closeIf([&](auto& open) { return open.menu.closesAt && now >= open.menu.closesAt; });
 }
 
 void moveTo(int pad, float const (&area)[4]) {

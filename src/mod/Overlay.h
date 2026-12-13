@@ -56,6 +56,7 @@ using Pick = std::function<void(int tab, int row, bool square)>;
 void install(); // once Direct3D is up
 int  open(int pad, Menu menu, Pick pick); // `pad`: the controller (pads::Pad index) that moves it (each has its own); its number
 void close(int number = 0); // that menu only (0: all), as if closed with B
+void closeExpired(); // the menus whose countdown (closesAt) ran out, as if closed with B
 bool isOpen(int pad); // whether that controller has a menu open
 void moveTo(int pad, float const (&area)[4]); // that controller's menu to another part of the window (its player's moved)
 void press(int pad, uint16_t pressed); // a controller's newly pressed buttons, for its own menu
