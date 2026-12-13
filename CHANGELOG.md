@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-13
+
+The mod loads on Linux again.
+
+### Fixed
+
+- **The mod loads on Linux with BedrockOnLinux again**: since 2.1.0 it needed `GameInput.dll`, which is turned off there, so LeviLamina refused the whole mod ("Module not found"). It now also reads controllers through `GameInputRedist.dll`, like the game, or through XInput when there is neither.
+
 ## [2.4.1] - 2026-12-12
 
 The mod's menus work on Direct3D 11 too.
@@ -238,7 +246,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.2...HEAD
+[2.4.2]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.2.0...v2.3.0

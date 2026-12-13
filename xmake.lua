@@ -23,7 +23,7 @@ if not has_config("vs_runtime") then
 end
 
 target("SplitScreenMod")
-    set_version("2.4.1")
+    set_version("2.4.2")
     add_rules("@levibuildscript/linkrule")
     add_rules("@levibuildscript/modpacker")
     if is_plat("windows") then
@@ -46,7 +46,7 @@ target("SplitScreenMod")
         set_toolchains("clang-cl")
     end
     add_packages("levilamina", "imgui")
-    add_syslinks("user32", "winhttp", "shell32", "ole32", "d3d11", "d3d12", "dxgi", "windowscodecs", "GameInput")
+    add_syslinks("user32", "winhttp", "shell32", "ole32", "d3d11", "d3d12", "dxgi", "windowscodecs")
     after_build(function (target) -- the pause-menu button's resource pack goes next to the dll
         local dest = path.join(os.projectdir(), "bin", target:name(), "resource_packs")
         os.tryrm(dest) -- copying onto an existing folder would nest it inside

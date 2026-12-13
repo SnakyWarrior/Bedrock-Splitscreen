@@ -4,6 +4,9 @@
 // logs for each controller slot.
 // GameInput's gamepad state has no Home button: Xbox pads report it through XInput's hidden XInputGetStateEx
 // (xinput1_4 ordinal 100); other pads through a raw controller button, at an index known per controller.
+// GameInput is loaded by hand: a dll the mod imports but Windows cannot find keeps the whole mod from loading, and on
+// Linux BedrockOnLinux turns GameInput.dll off and has only Microsoft's GameInputRedist.dll (the one the game uses; the
+// same interface). With neither, the pads are read through XInput alone (see pollXInput).
 #include "mod/Pads.h"
 
 #include <windows.h>
@@ -50,6 +53,51 @@ uint16_t toButtons(GameInputGamepadState const& g) {
        | (g.leftThumbstickX > 0.6f ? kRight : 0);
     return b;
 }
+uint16_t toButtons(XINPUT_GAMEPAD const& g) { // the mod's button bits are XInput's
+    constexpr int pushed = int(0.6f * 32767);
+    return uint16_t((g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kLB | kRB | kHome | kA | kB | kX))
+                    | (g.sThumbLY > pushed ? kUp : 0) | (g.sThumbLY < -pushed ? kDown : 0) | (g.sThumbLX < -pushed ? kLeft : 0)
+                    | (g.sThumbLX > pushed ? kRight : 0));
+}
+
+// Without GameInput: XInput pads only, with the vendor and product id from XInputGetCapabilitiesEx (ordinal 108).
+void pollXInput() {
+    struct CapabilitiesEx {
+        XINPUT_CAPABILITIES caps;
+        WORD                vendorId, productId, versionNumber, unknown1;
+        DWORD               unknown2;
+    };
+    auto lib   = LoadLibraryW(L"xinput1_4.dll");
+    auto state = lib ? reinterpret_cast<GetStateEx>(GetProcAddress(lib, MAKEINTRESOURCEA(100))) : nullptr;
+    auto caps  = lib ? reinterpret_cast<DWORD(WINAPI*)(DWORD, DWORD, DWORD, CapabilitiesEx*)>(GetProcAddress(lib, MAKEINTRESOURCEA(108))) : nullptr;
+    if (!state) return my_mod::noteText("pads: neither GameInput nor XInput available, the mod cannot read controllers itself");
+    my_mod::noteText("pads: no GameInput, reading controllers through XInput");
+    uint16_t last[4]{};
+    for (;;) {
+        for (int i = 0; i < 4; ++i) {
+            XINPUT_STATE s{};
+            bool         here = state(DWORD(i), &s) == ERROR_SUCCESS;
+            Pad          pad;
+            std::function<void(Pad const&, uint16_t)> onPress;
+            {
+                std::lock_guard lock(gLock);
+                if (here && !gPads[i].connected) {
+                    CapabilitiesEx c{};
+                    if (caps) caps(1, DWORD(i), 0, &c); // on failure the ids stay 0
+                    gPads[i] = {i, true, c.vendorId, c.productId, 0};
+                    my_mod::noteText(fmt::format("pads: XInput pad {} is {:04X}:{:04X}", i, c.vendorId, c.productId));
+                } else if (!here) gPads[i].connected = false;
+                gPads[i].buttons = here ? toButtons(s.Gamepad) : 0;
+                pad              = gPads[i];
+                onPress          = gOnPress;
+            }
+            uint16_t pressed = pad.buttons & ~last[i];
+            last[i]          = pad.buttons;
+            if (pressed && onPress) onPress(pad, pressed);
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+    }
+}
 } // namespace
 
 void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
@@ -59,8 +107,17 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
     }
     std::thread([] {
         IGameInput* input = nullptr;
-        if (FAILED(GameInputCreate(&input)) || !input)
-            return my_mod::noteText("pads: GameInput not available, the mod cannot read controllers itself");
+        char const* from  = "";
+        for (auto name : {"GameInput.dll", "GameInputRedist.dll"}) {
+            auto dll    = LoadLibraryA(name);
+            auto create = dll ? reinterpret_cast<decltype(&GameInputCreate)>(GetProcAddress(dll, "GameInputCreate")) : nullptr;
+            if (create && SUCCEEDED(create(&input)) && input) {
+                from = name;
+                break;
+            }
+            input = nullptr;
+        }
+        if (!input) return pollXInput();
         auto xinput = LoadLibraryW(L"xinput1_4.dll");
         auto xstate = xinput ? reinterpret_cast<GetStateEx>(GetProcAddress(xinput, MAKEINTRESOURCEA(100))) : nullptr;
         // connects and disconnects (and the ones there now, before RegisterDeviceCallback returns)
@@ -90,21 +147,16 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
             },
             &token
         );
-        my_mod::noteText("pads: reading controllers through GameInput");
+        my_mod::noteText(fmt::format("pads: reading controllers through GameInput ({})", from));
         uint16_t last[kMaxPads]{};
         for (;;) {
-            // XInput's state, by XInput slot (the mod's button bits are XInput's), for Home: GameInput's gamepad state
+            // XInput's state, by XInput slot, for Home: GameInput's gamepad state
             // has none. XInput slots and GameInput pads come in different orders, so a slot is paired with the pad
             // whose other presses match its own at the same moment.
             uint16_t xbuttons[4]{};
             for (DWORD k = 0; xstate && k < 4; ++k) {
                 XINPUT_STATE s{};
-                if (xstate(k, &s) != ERROR_SUCCESS) continue;
-                auto& g      = s.Gamepad;
-                int   pushed = int(0.6f * 32767);
-                xbuttons[k]  = (g.wButtons & (kUp | kDown | kLeft | kRight | kStart | kLB | kRB | kHome | kA | kB | kX))
-                            | (g.sThumbLY > pushed ? kUp : 0) | (g.sThumbLY < -pushed ? kDown : 0)
-                            | (g.sThumbLX < -pushed ? kLeft : 0) | (g.sThumbLX > pushed ? kRight : 0);
+                if (xstate(k, &s) == ERROR_SUCCESS) xbuttons[k] = toButtons(s.Gamepad);
             }
             for (int i = 0; i < kMaxPads; ++i) {
                 {
