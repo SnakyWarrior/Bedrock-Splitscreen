@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-13
+
+The controls come back after the Split screen menu in a paused game.
+
+### Fixed
+
+- **Closing the Split screen menu over a paused game no longer locks the controls**: playing alone, neither the controller nor the mouse and keyboard did anything afterwards.
+- Holding Select over the pause menu no longer opens the Split screen menu on top of the game's Social screen; the pause menu has its own Split screen button.
+
 ## [2.5.0] - 2026-12-13
 
 The Split screen menu opens without the Home button.
@@ -266,7 +275,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.5.0...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.5.1...HEAD
+[2.5.1]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.3...v2.5.0
 [2.4.3]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.1...v2.4.2

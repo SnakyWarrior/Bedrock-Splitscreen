@@ -4953,23 +4953,30 @@ static std::string packPicture(std::string const& name) { // a picture of the mo
 static void joinFresh(IMinecraftGame& game, int controller, int sub);
 
 // Work for the game's main loop (IMinecraftGame::update), which runs every frame even while the world is paused, when
-// the mod's executor tasks wait: what the controllers' thread asks for (menus open, picks).
-static std::mutex                         gGameTasksLock;
-static std::vector<std::function<void()>> gGameTasks;
-static void onGameThread(std::function<void()> task) {
+// the mod's executor tasks wait: what the controllers' thread asks for (menus open, picks), `delay` from now.
+struct GameTask {
+    std::chrono::steady_clock::time_point due;
+    std::function<void()>                 run;
+};
+static std::mutex            gGameTasksLock;
+static std::vector<GameTask> gGameTasks;
+static void onGameThread(std::function<void()> task, std::chrono::milliseconds delay = {}) {
     std::lock_guard lock(gGameTasksLock);
-    gGameTasks.push_back(std::move(task));
+    gGameTasks.push_back({std::chrono::steady_clock::now() + delay, std::move(task)});
 }
 static void gameUpdateDetour(void* self) {
     reinterpret_cast<void (*)(void*)>(gCfg["update"].origin)(self);
     // a join menu's 10 s are up. Not an executeAfter: that counts level ticks, which run once per player (5 s with two)
     overlay::closeExpired();
-    std::vector<std::function<void()>> tasks;
+    std::vector<GameTask> tasks;
     {
         std::lock_guard lock(gGameTasksLock);
-        tasks.swap(gGameTasks);
+        auto now   = std::chrono::steady_clock::now();
+        auto later = std::stable_partition(gGameTasks.begin(), gGameTasks.end(), [&](auto& task) { return task.due <= now; });
+        tasks.assign(std::make_move_iterator(gGameTasks.begin()), std::make_move_iterator(later));
+        gGameTasks.erase(gGameTasks.begin(), later);
     }
-    for (auto& task : tasks) task();
+    for (auto& task : tasks) task.run();
 }
 
 enum class MenuAct { Nothing, Swap, Kick, FreePad, Join, Account, LoginXbox, TakeOver, Screens, UiSmaller, UiBigger };
@@ -5094,7 +5101,7 @@ static void openPlayersMenu(int controller, int pad, int who, int tab, int focus
     overlay::open(pad, std::move(menu), [=](int t, int r, bool square) {
         onGameThread([=] {
             // the player moves again a moment later, so the button that closed the menu does not reach the game
-            ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+            onGameThread(
                 [controller, pad] {
                     if (!overlay::isOpen(pad)) holdPlayer(controller, false);
                 },
@@ -5170,7 +5177,7 @@ static void openScreenPicker(int controller, int pad, int who, int row) {
     holdPlayer(controller, true);
     overlay::open(pad, std::move(menu), [=](int t, int c, bool) {
         onGameThread([=] {
-            ll::thread::ClientThreadExecutor::getDefault().executeAfter(
+            onGameThread(
                 [controller, pad] {
                     if (!overlay::isOpen(pad)) holdPlayer(controller, false);
                 },
@@ -5268,13 +5275,18 @@ static void askToJoin(IMinecraftGame& game, int controller) {
 }
 
 // Home: the menu of the player on that controller; on a controller that is not playing, the join menu (as Start).
+// Held Select counts as Home (see Pads.cpp) only while playing: over the pause menu the game opens its Social screen with
+// the same button, and the pause menu has a Split screen button anyway.
 static void homePressed(pads::Pad pad) {
     int  controller = controllerOfPad(pad);
     auto client     = ll::service::getClientInstance();
     if (!client || !ll::service::getLevel()) return;
     if (controller < 0) return note("menu: Home on pad {} ({:04X}:{:04X}), which the game has no controller slot for", pad.index, pad.vid, pad.pid);
     for (auto& [sub, c] : client->getMinecraftGame().getClientInstanceMap())
-        if (c && c->getControllerId() == controller) return openPlayersMenu(controller, pad.index, int(sub), 0, -1);
+        if (c && c->getControllerId() == controller) {
+            if ((pad.buttons & pads::kView) && !c->getTopScreenName().starts_with("hud")) return;
+            return openPlayersMenu(controller, pad.index, int(sub), 0, -1);
+        }
     note("menu: Home on controller {}, which is not playing", controller);
     askToJoin(client->getMinecraftGame(), controller);
 }
