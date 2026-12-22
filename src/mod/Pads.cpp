@@ -14,6 +14,7 @@
 #include <xinput.h>
 
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -148,6 +149,7 @@ void start(std::function<void(Pad const&, uint16_t pressed)> onPress) {
                     device->AddRef();
                     gDevice[free] = device;
                     gPads[free]   = {free, true, info->vendorId, info->productId, 0};
+                    std::memcpy(gPads[free].id.data(), &info->deviceRootId, gPads[free].id.size());
                     my_mod::noteText(fmt::format("pads: pad {} is {:04X}:{:04X}", free, info->vendorId, info->productId));
                 } else if (slot >= 0) {
                     gDevice[slot]->Release();

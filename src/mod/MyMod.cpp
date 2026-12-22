@@ -56,6 +56,7 @@
 #include "mc/deps/json/Value.h"
 #include "mc/world/level/storage/db_helpers/Category.h"
 #include "mc/world/level/storage/LevelStorage.h"
+#include "mc/client/renderer/screen/MinecraftUIRenderContext.h"
 #include "mc/client/game/ClientInstance.h"
 #include "mc/client/options/IOptionRegistry.h"
 #include "mc/options/option_types/OptionID.h"
@@ -2170,6 +2171,26 @@ static uintptr_t makeViewDetour(Args8 out, Args8 rect, Args8 camera, Args8 view,
         }
     }
     return reinterpret_cast<uintptr_t (*)(Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8, Args8)>(gMakeViewOriginal)(out, rect, camera, view, proj, f, g, h, i);
+}
+// The interface's clip areas (a scrolling list's) are turned into window pixels with the shared context's interface size,
+// which is player 1's: with another size, other players' lists were cut short. The drawn player's own is lent to it.
+template <class F>
+static void withOwnGui(MinecraftUIRenderContext& self, F&& call) {
+    auto  ctx  = uintptr_t(&self.mScreenContext);
+    auto  slot = reinterpret_cast<void**>(ctx + 0xA0);
+    int   who  = *reinterpret_cast<uint8_t*>(ctx + 0x74);
+    void* own  = who < 4 ? gGuiBySub[who].load() : nullptr;
+    void* was  = *slot;
+    if (own) *slot = own;
+    call();
+    *slot = was;
+}
+static ll::memory::FuncPtr gScissorOriginal = nullptr, gClipOriginal = nullptr;
+static void scissorDetour(MinecraftUIRenderContext& self, RectangleArea const& rect) {
+    withOwnGui(self, [&] { reinterpret_cast<void (*)(MinecraftUIRenderContext&, RectangleArea const&)>(gScissorOriginal)(self, rect); });
+}
+static void clipDetour(MinecraftUIRenderContext& self, RectangleArea const& rect) {
+    withOwnGui(self, [&] { reinterpret_cast<void (*)(MinecraftUIRenderContext&, RectangleArea const&)>(gClipOriginal)(self, rect); });
 }
 static void uiProjDetour(uintptr_t ctx) {
     auto call = [&] { reinterpret_cast<void (*)(uintptr_t)>(gUiProjOriginal)(ctx); };
@@ -4904,39 +4925,59 @@ static void joinFresh(IMinecraftGame& game, int slot, int sub) {
 
 // ---- The mod's own menu (see Overlay.cpp), moved by one controller only ----
 // The game knows a controller as a GameInput device in a controller slot; the mod reads its own GameInput pads. They
-// are matched by vendor:product id; between identical controllers, the one that last pressed Start or Home.
+// are matched by GameInput's device id, else by vendor:product id, and then between identical controllers the one that
+// last pressed Start or Home.
 static std::array<std::atomic<int64_t>, pads::kMaxPads> gPadPressedAt{}; // pad -> when it last pressed Start or Home
 
-static std::string slotDeviceName(int controller) {
+static void* slotDevice(int controller) {
     auto handler = controllerHandler();
-    if (!handler) return {};
+    if (!handler) return nullptr;
     std::lock_guard lock(*handler->mPlayerInputsLock);
     auto&           inputs = *handler->mPlayerInputs;
-    if (!inputs.contains(controller)) return {};
+    if (!inputs.contains(controller)) return nullptr;
     auto pads = gamepadsOf(inputs.at(controller));
-    return pads.empty() ? std::string() : deviceName(pads.front());
+    return pads.empty() ? nullptr : pads.front();
+}
+static std::string slotDeviceName(int controller) {
+    auto device = slotDevice(controller);
+    return device ? deviceName(device) : std::string();
+}
+// GameInputDeviceInfo::deviceRootId of the game's device, at the offset the game's own code reads it.
+static bool isDevice(void* device, pads::DeviceId const& id) {
+    using GetInfo       = long (*)(void*, uint8_t const**);
+    uint8_t const* info = nullptr;
+    auto           fn   = reinterpret_cast<GetInfo>((*reinterpret_cast<void***>(device))[3]);
+    return id != pads::DeviceId{} && fn(device, &info) >= 0 && info && std::memcmp(info + 0x3A, id.data(), id.size()) == 0;
 }
 
 static int padOfController(int controller) {
-    auto name = slotDeviceName(controller);
+    auto device = slotDevice(controller);
+    if (!device) return -1;
+    auto all = pads::all();
+    for (auto& pad : all)
+        if (pad.connected && isDevice(device, pad.id)) return pad.index;
+    auto name = deviceName(device);
     int  best = -1;
-    for (auto& pad : pads::all())
+    for (auto& pad : all)
         if (pad.connected && fmt::format("{:04X}:{:04X}", pad.vid, pad.pid) == name
             && (best < 0 || gPadPressedAt[pad.index] > gPadPressedAt[best]))
             best = pad.index;
     return best;
 }
 
-// shortcut: two identical controllers both match their first slot; told apart only by Start/Home in padOfController
+// shortcut: without a device id, two identical controllers both match their first slot
 static int controllerOfPad(pads::Pad const& pad) {
     auto handler = controllerHandler();
     if (!handler) return -1;
-    auto            name = fmt::format("{:04X}:{:04X}", pad.vid, pad.pid);
+    auto            name   = fmt::format("{:04X}:{:04X}", pad.vid, pad.pid);
+    int             byName = -1;
     std::lock_guard lock(*handler->mPlayerInputsLock);
     for (auto& [id, input] : *handler->mPlayerInputs)
-        for (auto d : gamepadsOf(input))
-            if (deviceName(d) == name) return id;
-    return -1;
+        for (auto d : gamepadsOf(input)) {
+            if (isDevice(d, pad.id)) return id;
+            if (byName < 0 && deviceName(d) == name) byName = id;
+        }
+    return byName;
 }
 
 // The player on `controller` stands still while its menu is open (the game would also move it with the same buttons).
@@ -5291,6 +5332,17 @@ static void homePressed(pads::Pad pad) {
     askToJoin(client->getMinecraftGame(), controller);
 }
 
+// Outside a world the game listens to player 1's controller only: any other one that is used becomes player 1's (that
+// press only takes over). So whoever opens the world plays as player 1.
+static void takeMenus(pads::Pad const& pad) {
+    auto client = ll::service::getClientInstance();
+    if (!client || ll::service::getLevel()) return;
+    int from = controllerOfPad(pad), first = client->getControllerId();
+    if (from < 0 || first < 0 || from == first) return;
+    note("controller {} is used in the menus: it is player 1's now", from);
+    moveController(client->getMinecraftGame(), from, first, false);
+}
+
 // IMinecraftGame::addSubClientInstanceAndAssociateToUser, as called by the game's join prompt.
 static void joinRequestDetour(void* self, int controllerId) {
     auto original = reinterpret_cast<void (*)(void*, int)>(gCfg["addSubClientInstanceAndAssociateToUser"].origin);
@@ -5630,6 +5682,7 @@ bool MyMod::enable() {
         if (pressed & (pads::kStart | pads::kHome))
             gPadPressedAt[pad.index] = std::chrono::steady_clock::now().time_since_epoch().count();
         if (overlay::isOpen(pad.index)) return overlay::press(pad.index, pressed);
+        onGameThread([pad] { takeMenus(pad); });
         if (pressed & pads::kHome) onGameThread([pad] { homePressed(pad); });
         // Start on a controller that is not playing opens its menu at once: the game's own join prompt serves one
         // controller at a time (and none while the world is paused)
@@ -5676,6 +5729,12 @@ bool MyMod::enable() {
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x4CA9D50), fn(&uiProjDetour), &gUiProjOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("interface projection hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6C11670), fn(&scissorDetour), &gScissorOriginal,
+                             ll::memory::HookPriority::Normal) != 0)
+            note("ERROR: scissorDetour not hooked");
+        if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0x6C11CA0), fn(&clipDetour), &gClipOriginal,
+                             ll::memory::HookPriority::Normal) != 0)
+            note("ERROR: clipDetour not hooked");
         if (ll::memory::hook(reinterpret_cast<ll::memory::FuncPtr>(gameBase() + 0xBC55D90), fn(&makeViewDetour), &gMakeViewOriginal,
                              ll::memory::HookPriority::Normal) == 0)
             note("interface view hooked");

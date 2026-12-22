@@ -13,6 +13,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # LeviLauncher's store (lip) refuses a release whose lip.toml version is not the tag's
+      - name: lip.toml has the mod's version
+        shell: bash
+        run: |
+          mod=$(sed -n 's/.*set_version("\([^"]*\)").*/\1/p' xmake.lua); lip=$(sed -n 's/^version = "\([^"]*\)"/\1/p' lip.toml)
+          [ "$mod" = "$lip" ] || { echo "lip.toml says $lip, xmake.lua $mod"; exit 1; }
+
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           actions-cache-folder: .xmake-cache

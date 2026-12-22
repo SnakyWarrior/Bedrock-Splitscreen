@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.5.2] - 2026-12-22
+
+The mod installs from LeviLauncher's store again, and every controller works in the menus.
+
+### Fixed
+
+- **The mod installs from LeviLauncher's store again**: its `lip.toml` still said 1.4.0, so the store refused every newer release.
+- **Each controller opens its own player's Split screen menu** when the controllers look the same to the game (on Linux they all can): Home or Select on player 2's opened player 1's menu.
+- **Any controller works in the title screen**: only the first one the game found did. Press a button on another one and it takes over; whoever opens the world is player 1.
+- **Lists are no longer cut short** (the Creative inventory's items, for one) for a player whose interface size is different from player 1's.
+
 ## [2.5.1] - 2026-12-13
 
 The controls come back after the Split screen menu in a paused game.
@@ -275,7 +286,8 @@ Bedrock Splitscreen 2: a menu of its own in the game's Ore UI look, and every pl
 - Each controller gets its own player.
 - Call sites are detected by code pattern, not fixed addresses.
 
-[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.5.1...HEAD
+[Unreleased]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.5.2...HEAD
+[2.5.2]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.5.1...v2.5.2
 [2.5.1]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.3...v2.5.0
 [2.4.3]: https://github.com/SnakyWarrior/Bedrock-Splitscreen/compare/v2.4.2...v2.4.3
